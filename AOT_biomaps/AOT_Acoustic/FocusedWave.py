@@ -12,7 +12,6 @@ try:
     KWAVE_AVAILABLE = True
 except ImportError:
     KWAVE_AVAILABLE = False
-    warnings.warn("kWave is not available. Some acoustic simulation features will be disabled.", UserWarning)
 
 
 class FocusedWave(AcousticField):

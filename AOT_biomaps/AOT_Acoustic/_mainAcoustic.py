@@ -1,16 +1,16 @@
-import copy
+from __future__ import annotations
+
 import AOT_biomaps
 from AOT_biomaps.Config import config
 from AOT_biomaps.AOT_Acoustic.AcousticTools import calculate_envelope, calculate_envelope_squared, loadmat, sensor_data_to_grid, compute_target_sizes, resample_field, to_pipeline_layout
 from AOT_biomaps.AOT_Acoustic.AcousticEnums import TypeSim, Dim, FormatSave, WaveType
 from AOT_biomaps.AOT_Medium import Medium
 
-
+import copy
 import os
 import numpy as np
 import shutil
 from scipy.io import loadmat as scipy_loadmat
-
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 import h5py
@@ -28,6 +28,7 @@ try:
     import cupy as cp
     CUPY_AVAILABLE = True
 except ImportError:
+    cp = None
     CUPY_AVAILABLE = False
 
 # Optional kwave imports - will be None if kwave is not installed
@@ -97,7 +98,6 @@ try:
             
 except ImportError:
     KWAVE_AVAILABLE = False
-    print("[AOT-biomaps] Warning: kWave is not available. Some acoustic simulation features will be disabled.")
 
 from AOT_biomaps.Settings import Params
 
@@ -383,7 +383,7 @@ class AcousticField(ABC):
                 from IPython.display import HTML
                 return HTML(ani.to_jshtml())
             except ImportError:
-                print("[AOT-biomaps] IPython not available. Returning animation object without HTML wrapper.")
+                print("[AOT-biomaps] IPython not available. Returning animation object without HTML wrapper. (install aot-biomaps[notebook] to enable HTML display in Jupyter notebooks)")
                 return ani
         except Exception as e:
             print(f"[AOT-biomaps] Error creating animation: {e}")
