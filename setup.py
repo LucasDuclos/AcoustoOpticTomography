@@ -24,7 +24,7 @@ OPTIONAL_DEPENDENCIES = {
 
 setup(
     name='aot-biomaps',
-    version='2.9.1024',
+    version='2.9.1027',
     packages=find_packages(),
     package_dir={'': '.'},
     include_package_data=True,
@@ -44,6 +44,9 @@ setup(
         'console_scripts': ['aot-biomaps = AOT_biomaps.__main__:main'],
     },
 )
+
+
+
 
 
 

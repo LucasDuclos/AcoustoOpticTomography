@@ -94,6 +94,7 @@ def calibrate_prior_FISTA(
     potential_shape: PotentialShapeType,
     potential_radius: int,
     L_data: float,
+    delta_phys: float = 1.0,
     num_warmup: int = 10,
     show_logs: bool = False
 ):
@@ -137,10 +138,12 @@ def calibrate_prior_FISTA(
     pos = lambda_w[lambda_w > 0]
     amp = float(xp.mean(pos)) if pos.size > 0 else 1.0
 
-    # Prior gradient scale at beta=1 (delta scaled to image amplitude)
+    # Prior gradient scale at beta=1
+    # Huber: delta in image-amplitude units | Nuyts RDP: delta dimensionless
+    delta_cal = delta_phys * amp if potential_type == PotentialType.HUBER else delta_phys
     grad_U1, _, _ = get_potential_function(
         potential_type, SMatrix, lambda_w,
-        beta=1.0, delta=amp,
+        beta=1.0, delta=delta_cal,
         shape=potential_shape, radius=potential_radius,
         compute_grad=True, compute_hess=False, compute_energy=False,
         use_surrogate_hessian=False
@@ -154,16 +157,32 @@ def calibrate_prior_FISTA(
 
     return G_f, G_U, amp
 
-def calculate_step_size_FISTA(SMatrix, preconditioner, potential_type, beta, delta, num_iters, L_data, show_logs):
+def calculate_step_size_FISTA(SMatrix, preconditioner, potential_type, beta, delta, num_iters, L_data, amp=1.0, show_logs=True):
     """
     Compute the step size α = 1 / (L_data + L_prior).
 
     L_data = λ_max(P⁻¹ Aᴴ A) via power iteration.
+
     L_prior from Gershgorin bounds on the regularization Hessian,
-    expressed with the INTERNAL (calibrated) beta.
+    expressed with the INTERNAL (calibrated) beta:
+
+    - QUADRATIC: L_prior = 8β
+      (cross neighborhood, normalized weights -> ∑w ≈ 4, factor 2 for ∂²/∂u_i∂u_j symmetry)
+
+    - HUBER: linear-region bound 8β, guarded against the quadratic-region
+      blow-up L_tip = 8β/δ (δ_int in image-amplitude units), capped at 10·L_data.
+
+    - RELATIVE_DIFFERENCE (Nuyts 2002): U_ij = βw·d²/(d² + δ·s² + ε).
+      Maximum curvature at d=0: h = 2βw/(δ·s² + ε) ≈ 2βw/(δ·(2·amp)²),
+      hence the rigorous bound L_prior ≈ 8β/(δ·4·amp²), capped at 10·L_data.
+      amp = mean amplitude of the warm-up reconstruction (~1 on y/y_max-normalized data).
+
+    Args:
+        amp: warm-up image amplitude (from calibrate_prior_FISTA). Used only
+            for the RELATIVE_DIFFERENCE bound. Defaults to 1.0 (normalized data).
     """
     if L_data is None:
-      L_data = estimate_lipschitz_constant(SMatrix, preconditioner=preconditioner, num_iters=num_iters, show_logs=show_logs)
+        L_data = estimate_lipschitz_constant(SMatrix, preconditioner=preconditioner, num_iters=num_iters, show_logs=show_logs)
 
     if potential_type == PotentialType.QUADRATIC:
         L_prior = 8.0 * beta
@@ -176,8 +195,12 @@ def calculate_step_size_FISTA(SMatrix, preconditioner, potential_type, beta, del
         if delta > 0:
             L_prior = max(L_prior, min(8.0 * beta / max(delta, 1e-30), 10.0 * L_data))
     elif potential_type == PotentialType.RELATIVE_DIFFERENCE:
-        gamma = 0.05  # Must strictly match the 'gamma' defined in the RDP kernel
-        L_prior = 8.0 * (2.0 * beta / gamma)
+        # Nuyts 2002: h(d=0) = 2βw/(δ·s²+ε), s ≈ 2·amp  ->  L_prior ≈ 8β/(δ·4·amp²)
+        if delta > 0:
+            s2 = max(4.0 * amp * amp, 1e-30)
+            L_prior = max(8.0 * beta, min(8.0 * beta / (delta * s2), 10.0 * L_data))
+        else:
+            L_prior = 0.0
     else:
         L_prior = 0.0
 
@@ -215,17 +238,56 @@ def FISTA(
     Fast Iterative Shrinkage-Thresholding Algorithm (FISTA).
 
     β IS DIMENSIONLESS (relative prior strength):
-        β ≈ ||∇U|| / ||∇f||  is enforced by runtime calibration, so
-        β ∈ [0.01, 1] has the SAME meaning for any dataset, SMatrix
-        normalization, data amplitude or potential function.
-        β=0 → no regularization, β~0.1-0.3 → mild smoothing (typical
-        optimum), β>1 → strong smoothing.
+        β ≈ ||∇U|| / ||∇f|| is enforced by runtime calibration, so β ∈ [0.01, 1] has the SAME meaning for any dataset, SMatrix normalization, data amplitude or potential function.
+        β=0 → no regularization, β~0.1-0.3 → mild smoothing (typical optimum), β>1 → strong smoothing.
 
-    δ is a RELATIVE Huber threshold (fraction of the image amplitude,
-    measured on a warm-up reconstruction): δ=0.01 means the transition
-    quadratic→linear occurs at 1% of typical image amplitude.
+    δ IS POTENTIAL-DEPENDENT (hyperparameter internal to U):
 
-    Other args: see previous docstring (unchanged).
+        * HUBER — RELATIVE threshold, in fraction of the image amplitude (measured on a warm-up reconstruction λ_w):
+            δ_int = δ_phys * amp(λ_w)
+            U_ij = βw·(d²/2δ if |d|≤δ else |d| - δ/2)
+            δ=0.01 means the quadratic→linear transition occurs at 1% of the typical image amplitude.
+
+        * RELATIVE_DIFFERENCE — dimensionless edge-preservation parameter of the Nuyts (2002) prior:
+              U_ij = βw·d² / (d² + δ·(u_i+u_j)² + ε)
+          δ_int = δ_phys (NO amplitude calibration: δ is already relative to the local image scale u_i+u_j, which is the whole point of RDP).
+          δ→0   → sharp edge preservation (approaches TV-like behavior),
+          δ→∞   → quadratic-like smoothing.
+          δ ∈ [0.01, 0.1] is typical (Nuyts used δ=1 on PET data).
+
+        * QUADRATIC — δ unused.
+
+    Args:
+        SMatrix: SMatrix instance (SMatrix_DENSE, SMatrix_CSR or SMatrix_SELL).
+            Must implement forward_projection(), backward_projection(), and expose .Z, .X, .T, .N, .device, .matrix_type, .isComplexSMatrix, .normalization_factor, .experiment.OpticImage.
+        y: measured data, shape (T, N). Complex if SMatrix.isComplexSMatrix (4-phase quadrature), else real. Normalized internally by y_max; the output is rescaled back via y_max/normalization_factor.
+        numIterations: number of main-loop iterations (default 100).
+        alpha: step size. "auto" -> α = 1/(L_data + L_prior) with L_data from power iteration and L_prior from Gershgorin bounds (see calculate_step_size_FISTA). A float overrides it.
+        beta: dimensionless prior strength β_phys (default 0.1).
+            Calibrated at runtime: β_int = β_phys * G_f / G_U.
+        delta: potential hyperparameter δ_phys (default 0.01). Meaning depends on potential_type (see δ section above).
+        numIterations_stepCalculation: power-iteration iterations for L_data estimation (default 20).
+        potential_type: PotentialType.QUADRATIC (default), .HUBER, .RELATIVE_DIFFERENCE or .NONE.
+        potential_shape: neighborhood shape, PotentialShapeType.CROSS (default), .SQUARE or .CIRCLE.
+        potential_radius: neighborhood radius in pixels (default 2).
+        preconditioner_type: PreconditionerType.NONE (default) or .DIAGONAL.
+        stop_criterion: StopCriterionType.MAX_ITERATIONS (default), .RELATIVE_CHANGE, .COST_FUNCTION, .MSE or .GRADIENT_NORM.
+        stop_threshold: stopping threshold on the averaged windowed criterion (default 100.0, i.e. effectively disabled).
+        stop_window_size: averaging window size for the criterion (default 5).
+        device: None (keep current), 'cpu', 'gpu' or 'gpu:<index>'. Transfers the SMatrix if needed (see ensure_device).
+        isSavingEachIteration: if True (default), returns the list of saved snapshots; if False, returns only the final image.
+        isCostFunction: if True, records the cost history 0.5·||Aλ−y||² + U(λ) at each iteration (requires one extra potential evaluation per iteration).
+        withTumor: selects the ground-truth reference (phantom if True, laser intensity if False) used by the MSE stopping criterion and get_ground_truth.
+        max_saves: maximum number of saved snapshots (default 5000); iterations are subsampled uniformly if numIterations > max_saves.
+        show_logs: if True (default), prints calibration, step size and stopping messages.
+        show_criterion: if True (default), displays the live criterion value in the tqdm postfix (requires show_logs).
+
+    Returns:
+        If isSavingEachIteration:
+            (saved_lambda, saved_indices_list, cost_history)
+        else:
+            ([final_result], [it + 1], cost_history)
+        where images are numpy arrays of shape (Z, X), rescaled to physical units by y_max / SMatrix.normalization_factor.
     """
     ensure_device(SMatrix, device, show_logs=show_logs)
     xp = get_array_module(SMatrix)
@@ -244,6 +306,8 @@ def FISTA(
         y_max = float(np.max(np.abs(y))) if SMatrix.isComplexSMatrix else float(np.max(y))
         if y_max > 0:
             y_norm = y / y_max
+        else:
+            y_norm = y
 
         y_flat = xp.asarray(y_norm.T.flatten().astype(data_dtype))
 
@@ -270,12 +334,18 @@ def FISTA(
             G_f, G_U, amp = calibrate_prior_FISTA(
                 SMatrix, y_flat, preconditioner,
                 potential_type, potential_shape, potential_radius,
-                L_data, num_warmup=10, show_logs=show_logs
+                L_data, delta_phys=delta_phys, num_warmup=10, show_logs=show_logs
             )
             # Enforce  ||∇U|| ≈ β_phys * ||∇f||  at the working point:
             beta_int = beta_phys * G_f / G_U
             # δ in internal image-amplitude units:
-            delta_int = delta_phys * amp
+            if potential_type == PotentialType.HUBER:
+                delta_int = delta_phys * amp
+            elif potential_type == PotentialType.RELATIVE_DIFFERENCE:
+                # Nuyts 2002: δ is related to (u_i+u_j) -> already dimensionless, so we can use it directly
+                delta_int = delta_phys
+            else:
+                delta_int = 0.0
 
         prior_ratio = beta_phys  # by construction: ||∇U||/||∇f|| ≈ β_phys
         if show_logs:
@@ -291,17 +361,20 @@ def FISTA(
         lambda_bar = xp.zeros(ZX, dtype=xp.float32)
         t = 1.0
 
+        Ax = xp.zeros_like(y_flat)
+        Alambda_bar = xp.zeros_like(y_flat)
+
         residual_buffer = xp.empty_like(y_flat)
 
         save_indices = np.unique(np.append(np.arange(0, numIterations, max(1, numIterations // max_saves)), numIterations - 1)).tolist()
         saved_lambda = []
         saved_indices_list = []
-        cost_history = [] if isCostFunction else None
+        cost_history = []
         window_history = []
 
         prec_str = preconditioner.get_name()
         cplx_str = "COMPLEX (4-phases quadrature) " if SMatrix.isComplexSMatrix else "REAL "
-        delta_str = f" / δ_rel={delta_phys:.2e}" if potential_type == PotentialType.HUBER else ""
+        delta_str = f" / δ_rel={delta_phys:.2e}" if potential_type in [PotentialType.HUBER, PotentialType.RELATIVE_DIFFERENCE] else ""
         description = f"[AOT-biomaps] {cplx_str}FISTA --- {prec_str} ({SMatrix.matrix_type.name}) with {potential_type.name} β={beta_phys:.2e} (ratio≈{prior_ratio:.1e}){delta_str} --- {'WITH' if withTumor else 'WITHOUT'} TUMOR --- DEVICE: {SMatrix.device.upper()}"
 
         iterator = trange(numIterations, desc=description) if show_logs else range(numIterations)
@@ -311,12 +384,12 @@ def FISTA(
         # ==========================================================
         for it in iterator:
             prev_lambda = lambda_flat.copy()
+            prev_Ax = Ax 
 
-            Alambda_bar = forward_projection(SMatrix, lambda_bar)
             xp.subtract(Alambda_bar, y_flat, out=residual_buffer)
 
             # --- PRIOR GRADIENT --- ∇U(λ_bar)
-            grad_U, _, _ = get_potential_function(potential_type, SMatrix, lambda_bar, beta=beta_int, delta=delta_int, shape=potential_shape, radius=potential_radius, compute_grad=True, compute_hess=False, compute_energy=isCostFunction, use_surrogate_hessian=False)
+            grad_U, _, _ = get_potential_function(potential_type, SMatrix, lambda_bar, beta=beta_int, delta=delta_int, shape=potential_shape, radius=potential_radius, compute_grad=True, compute_hess=False, compute_energy=False, use_surrogate_hessian=False)
 
             # --- DATA FIDELITY GRADIENT WITH PRECONDITIONING ---
             grad_fidelity_prec = xp.ascontiguousarray(preconditioner.apply_inverse(xp.real(backward_projection(SMatrix, residual_buffer))), dtype=xp.float32)
@@ -338,8 +411,11 @@ def FISTA(
 
             t = t_next
 
-            if isCostFunction:
-                Ax = forward_projection(SMatrix, lambda_flat)
+            # --- UNIQUE FORWARD PROJECTION & LINEAR EXTRAPOLATION ---
+            Ax = forward_projection(SMatrix, lambda_flat)
+            Alambda_bar = Ax + float(momentum) * (Ax - prev_Ax)
+
+            if isCostFunction or stop_criterion == StopCriterionType.COST_FUNCTION:
                 _, _, U_x = get_potential_function(potential_type, SMatrix, lambda_flat, beta=beta_int, delta=delta_int, shape=potential_shape, radius=potential_radius, compute_grad=False, compute_hess=False, compute_energy=True, use_surrogate_hessian=False)
                 fidelity = 0.5 * float(xp.vdot(Ax - y_flat, Ax - y_flat).real)
                 cost_history.append(fidelity + U_x)
@@ -351,11 +427,14 @@ def FISTA(
                     ground_truth = SMatrix.experiment.OpticImage.phantom if withTumor else SMatrix.experiment.OpticImage.laser.intensity
                 gradient_for_stop = total_grad if stop_criterion == StopCriterionType.GRADIENT_NORM else None
                 isStop, val = check_stopping_criterion(SMatrix, lambda_flat, prev_lambda, stop_criterion, stop_threshold, window_size=stop_window_size, history=cost_history, ground_truth=ground_truth, gradient=gradient_for_stop, window_history=window_history)
+                
                 if show_logs and show_criterion:
                     iterator.set_postfix_str(f"{stop_criterion.name}: {val:.2e}")
+                
                 if isStop:
                     if show_logs: print(f"\n[AOT-biomaps] Stopping Criterion {stop_criterion.name} reached at iteration {it}.")
-                    cost_history.pop() if isCostFunction else None
+                    if not isCostFunction and stop_criterion == StopCriterionType.COST_FUNCTION:
+                        cost_history.pop() if cost_history else None
                     break
 
             if isSavingEachIteration and it in save_indices:

@@ -287,34 +287,31 @@ if CUPY_AVAILABLE:
         int z = i / X;
         int x = i % X;
         float u_i = U[i];
-        
-        float gamma = 0.05f;
-        
+
+        float eps = 1e-8f;
+
         float g = 0.0f;
         float h = 0.0f;
         float e = 0.0f;
-        
+
         for(int k = 0; k < num_neighbors; ++k) {
             int nz = z + dz[k];
             int nx = x + dx[k];
-            
+
             if (nz >= 0 && nz < Z && nx >= 0 && nx < X) {
                 float u_j = U[nz * X + nx];
-                float diff = u_i - u_j;
-                float abs_diff = abs(diff);
-                float sum_ij = u_i + u_j;
                 float weight = w[k];
-                
-                float denom = sum_ij + gamma + delta * abs_diff;
-                float denom_sq = denom * denom;
-                
-                float sign_diff = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
-                float d_denom = 1.0f + delta * sign_diff;
-                
-                g += beta * weight * (2.0f * diff * denom - (diff * diff) * d_denom) / denom_sq;
-                
-                h += beta * weight * 2.0f / denom;
-                e += beta * weight * (diff * diff) / denom;
+
+                float d = u_i - u_j;
+                float s = u_i + u_j;
+
+                float A = delta * s * s + eps;   // Nuyts 2002 denominator term
+                float D = d * d + A;
+                float Dsq = D * D;
+
+                g += beta * weight * (2.0f * d * A - 2.0f * delta * s * d * d) / Dsq;
+                h += beta * weight * 2.0f * A / Dsq;
+                e += beta * weight * (d * d) / D;
             }
         }
         grad_out = g;
@@ -466,13 +463,14 @@ def get_potential_function(
                     e[mask_lin] = beta * w * (abs_diff[mask_lin] - 0.5 * delta)
                     
                 elif potential_type == PotentialType.RELATIVE_DIFFERENCE:
-                    gamma = 0.05
-                    denom = u_i + u_j + gamma + delta * xp.abs(diff)
-                    d_denom = 1.0 + delta * xp.sign(diff)
-                    
-                    g = beta * w * (2.0 * diff * denom - (diff**2) * d_denom) / (denom**2)
-                    h = beta * w * 2.0 / denom
-                    e = beta * w * (diff**2) / denom
+                    eps = 1e-8
+                    s = u_i + u_j
+                    A = delta * s**2 + eps
+                    D = diff**2 + A
+
+                    g = beta * w * (2.0 * diff * A - 2.0 * delta * s * diff**2) / (D**2)
+                    h = beta * w * 2.0 * A / (D**2)
+                    e = beta * w * (diff**2) / D
 
                 if compute_grad: grad_img[slice_c_z, slice_c_x] += g
                 if compute_hess: hess_img[slice_c_z, slice_c_x] += h
