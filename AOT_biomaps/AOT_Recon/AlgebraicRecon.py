@@ -362,8 +362,11 @@ class AlgebraicRecon(Recon):
             elif self.experiment.AOsignal_withoutTumor is not None:
                 self.experiment.AOsignal_withoutTumor_demodulated = self.experiment.demodulate_AOsignal(withTumor=False)
             else:
-                raise ValueError("[AOT-biomaps] No AO signal available for demodulation. Please provide at least one signal, with or without tumor.")
-            self.experiment.AcousticFields_demodulated = self.experiment.demodulate_acoustic_fields()
+                print("[AOT-biomaps] Warning No AO signal available for demodulation. Please provide at least one signal, with or without tumor.")
+            if self.experiment.AcousticFields is not None:
+                self.experiment.AcousticFields_demodulated = self.experiment.demodulate_acoustic_fields()
+            else:
+                print("[AOT-biomaps] Warning: No acoustic fields available for demodulation. Please provide acoustic fields for complex reconstruction.")
     
     def _validate_potential_compatibility(self, errors: list):
         """
@@ -528,6 +531,49 @@ class AlgebraicRecon(Recon):
             self.SMatrix = self._fill_SMatrix_SELL(isShowLogs=isShowLogs, isLoading=False, SMatrixPath=None)
         else:
             raise ValueError(f"[AOT-biomaps] Unsupported SMatrix type: {self.smatrixType}")
+        
+    def generate_SMatrix_on_the_fly(
+        self,
+        tempFieldName: str = "Kwave",
+        generation_type: str = "envelope_squared",
+        show_field_logs: bool = False,
+        backend: str = "python",
+        keep_on_gpu: bool = False,
+        isShowLogs: bool = True,
+        checkpoint_dir: Optional[str] = None, 
+        checkpoint_every: int = 50
+    ):
+        """
+        Generates the k-Wave acoustic fields and builds the SELL SMatrix on the fly,
+        without writing any .img/.hdr files and without saturating RAM or VRAM.
+        """
+        if self.smatrixType != SMatrixType.SELL:
+            raise ValueError("[AOT-biomaps] generate_SMatrix_on_the_fly currently only supports SMatrixType.SELL.")
+
+        if isShowLogs:
+            print("[AOT-biomaps] Building SELL SMatrix ON-THE-FLY with relative threshold =", self.sparseThreshold, flush=True)
+
+        self.SMatrix = SMatrix_SELL(
+            experiment=self.experiment,
+            device=self.device,
+            block_rows=self.blockRows,
+            relative_threshold=self.sparseThreshold,
+            slice_height=self.sliceHeight,
+            sigma=self.sigma_sell,
+            isComplexSMatrix=self.isComplexRecon,
+        )
+        self.SMatrix.allocate_on_the_fly(
+            tempFieldName=tempFieldName,
+            generation_type=generation_type,
+            show_log=show_field_logs,
+            backend=backend,
+            keep_on_gpu=keep_on_gpu,
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_every=checkpoint_every
+        )
+        if isShowLogs:
+            print(f"[AOT-biomaps] SELL SMatrix size: {self.SMatrix.get_matrix_size()['total_gb']:.2f} GB", flush=True)
+            print(f"[AOT-biomaps] SELL sparse matrix density: {self.SMatrix.compute_density():.2f}%", flush=True)
         
     def load_SMatrix(self, SMatrixPath: str, isShowLogs=True):
         if self.smatrixType == SMatrixType.DENSE:

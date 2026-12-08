@@ -90,20 +90,33 @@ class AnalyticRecon(Recon):
             else:
                 AOsignal = self.experiment.AOsignal_withoutTumor
 
-        if hasattr(self.experiment, "expParams"):
-            SampleRate = self.experiment.expParams['SampleRate'] if self.experiment.expParams['SampleRate'] is not None else self.experiment.params.general['ft']
-        else:
-            SampleRate = self.experiment.params.general['ft']
-        d_t = 1 / float(SampleRate)
-        t_array = np.arange(0, AOsignal.shape[0])*d_t
-        Z = t_array * self.experiment.params.acoustic['medium']['c0']
-        X_m = np.arange(0, self.experiment.params.acoustic['probe']['num_elements'])* self.experiment.params.acoustic['probe']['element_width']
-        dfX = 1 / (X_m[1] - X_m[0]) / len(X_m)
+        exp_params = getattr(self.experiment, "expParams", None)
+        SampleRate = (exp_params.get("SampleRate") if exp_params is not None else None)
+
+        if SampleRate is None:
+            SampleRate = self.experiment.params.general["ft"]
+
+        SampleRate = float(SampleRate)
+
+        if not np.isfinite(SampleRate) or SampleRate <= 0:
+            raise ValueError(f"Invalid sampling frequency: {SampleRate}")
+
+        d_t = 1.0 / SampleRate
+        t_array = np.arange(AOsignal.shape[0]) * d_t
+        Z = t_array * self.experiment.params.acoustic["medium"]["c0"]
+        probe = self.experiment.params.acoustic["probe"]
+        n_elements = int(probe["num_elements"])
+        element_width = float(probe["element_width"])
+        element_kerf = float(probe.get("element_kerf", probe.get("kerf", 0.0)))       
+        pitch = element_width + element_kerf # Element pitch
+        X_m = np.arange(n_elements) * pitch
+        dfX = 1.0 / (pitch * n_elements)
         self.reconGridZ = Z
-        self.reconGridX = (np.arange(self.experiment.params.acoustic['probe']['num_elements']) - (self.experiment.params.acoustic['probe']['num_elements'] - 1) / 2.0) * self.experiment.params.acoustic['probe']['element_width']
-        if hasattr(self.experiment, "expParams"):
-            self.experiment.expParams['Xrange'] = [X_m[0], X_m[-1]]
-            self.experiment.expParams['Zrange'] = [Z[0], Z[-1]]
+        self.reconGridX = (np.arange(n_elements) - (n_elements - 1) / 2.0) * pitch
+
+        if exp_params is not None:
+            exp_params["Xrange"] = [float(X_m[0]), float(X_m[-1])]
+            exp_params["Zrange"] = [float(Z[0]), float(Z[-1])]
         if withTumor:
             # self.AOsignal_demoldulated = self.experiment.demodulate_AOsignal(withTumor=True)
             if self.analyticType == AnalyticType.iFOURIER:
