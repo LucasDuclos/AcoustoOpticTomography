@@ -49,7 +49,9 @@ from AOT_biomaps.AOT_Acoustic.AcousticTools import (
     get_transfer_chunk_frames,
     loadmat,
     resample_bandlimited,
-    _resample_axis
+    _resample_axis,
+    load_probe_calibration,
+    select_calibration_condition
 )
 from AOT_biomaps.AOT_Medium import Medium
 from AOT_biomaps.Settings import Params
@@ -191,6 +193,12 @@ class AcousticField(ABC):
         self.burst = None
         self.delayedSignal = None
         self.last_decimation = None
+        self.sensitivity_map = None
+        self.cross_talk_matrix = None
+
+        calibration_file = self.params.acoustic.get("probe", {}).get("calibration_file")
+        if calibration_file:
+            self.set_probe_calibration(calibration_file)
 
         if self.params.acoustic["typeSim"] == TypeSim.KWAVE.value:
             self.generate_burst_signal()
@@ -201,12 +209,44 @@ class AcousticField(ABC):
 
     def __del__(self):
         """Release references owned by the acoustic-field object."""
-        for attribute in ("field", "burst", "delayedSignal"):
+        for attribute in ("field", "burst", "delayedSignal", "sensitivity_map", "cross_talk_matrix"):
             try:
                 setattr(self, attribute, None)
             except Exception:
                 # Destructors must not raise during interpreter shutdown.
                 pass
+
+    def set_probe_calibration(self, path, f_us=None, voltage=None):
+        """Load a probe calibration and select the condition for this simulation.
+
+        The calibration file (.npz written by
+        :func:`AOT_biomaps.AOT_Acoustic.AcousticTools.save_probe_calibration`)
+        stores per-element emission sensitivity and the cross-talk matrix for
+        each (frequency, voltage) acquisition condition. The condition nearest
+        to (f_us, voltage) is selected; both default to the simulation
+        parameters (acoustic.f_US and acoustic.emission.voltage). The selected
+        maps are applied to the k-Wave source in ``_set_up_source``.
+
+        Args:
+            path: Path to the .npz calibration file.
+            f_us: Emission frequency in Hz. Defaults to params.acoustic['f_US'].
+            voltage: Emission voltage in V. Defaults to
+                params.acoustic['emission']['voltage'].
+
+        Returns:
+            tuple: (sensitivity_map, cross_talk_matrix) now stored on self.
+        """
+        calibration = load_probe_calibration(path)
+        num_elements = int(self.params.acoustic['probe']['num_elements'])
+        if int(calibration['num_elements']) != num_elements:
+            raise ValueError(
+                f"[AOT-biomaps] Calibration has {calibration['num_elements']} elements but the probe has {num_elements}.")
+        if f_us is None:
+            f_us = self.params.acoustic['f_US']
+        if voltage is None:
+            voltage = self.params.acoustic['emission']['voltage']
+        self.sensitivity_map, self.cross_talk_matrix = select_calibration_condition(calibration, f_us, voltage)
+        return self.sensitivity_map, self.cross_talk_matrix
 
     def generate_field(
         self,
@@ -678,7 +718,9 @@ class AcousticField(ABC):
 
         Arguments:
             burst: The excitation burst signal.
-            dead_piezo: Optional list of indices for inactive piezo elements.
+            dead_piezo: Optional list of element indices forced to zero emission
+                (applied as sensitivity 0, like elements measured dead in the
+                probe calibration).
             GPUdevice: The GPU device index to use.
             generation_type: The type of output to generate ("envelope", "envelope_squared", or "field").
             show_log: Whether to print log messages.

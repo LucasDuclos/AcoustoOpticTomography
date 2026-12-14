@@ -25,6 +25,7 @@ really need to return unused cached memory to the CUDA driver.
 from __future__ import annotations
 
 import gc
+import json
 import math
 import os
 import numpy as np
@@ -1293,3 +1294,151 @@ def tukey_window(N, alpha=0.5):
         w[left] = 0.5 * (1 + np.cos(np.pi * (e - n[left]) / e))
         w[right] = 0.5 * (1 + np.cos(np.pi * (n[right] - (N - 1 - e)) / e))
     return w
+
+
+# ---------------------------------------------------------------------------
+# Probe calibration (per-element emission sensitivity and cross-talk)
+# ---------------------------------------------------------------------------
+
+CALIBRATION_FORMAT_VERSION = 1
+
+
+def save_probe_calibration(path, sensitivity, cross_talk, frequencies_hz, voltages_v, probe=None, meta=None):
+    """Save a probe calibration to an .npz file.
+
+    The calibration stores the per-element emission sensitivity and the
+    element-to-element cross-talk matrix measured on the physical probe
+    (e.g. with single-element firings on the Aixplorer), for each
+    (frequency, voltage) acquisition condition.
+
+    Args:
+        path: Output .npz file path.
+        sensitivity: Per-element emission sensitivity, shape
+            (n_freq, n_volt, num_elements), linear scale (diagonal of the
+            single-TX response matrix), typically normalized to max 1.
+        cross_talk: Cross-talk matrix, shape
+            (n_freq, n_volt, num_elements, num_elements); cross_talk[i, j] is
+            the fraction of the signal emitted by element j that appears on
+            element i. Diagonal should be 1.
+        frequencies_hz: Emission frequencies of each condition, shape (n_freq,).
+        voltages_v: Emission voltages of each condition, shape (n_volt,).
+        probe: Optional dict with probe geometry keys 'num_elements',
+            'element_width', 'element_kerf', 'pitch' (meters).
+        meta: Optional dict of acquisition metadata (water temperature,
+            sound speed, session name...). Stored as a JSON string.
+
+    Returns:
+        str: The path written.
+    """
+    sensitivity = np.asarray(sensitivity, dtype=np.float64)
+    cross_talk = np.asarray(cross_talk, dtype=np.float64)
+    frequencies_hz = np.atleast_1d(np.asarray(frequencies_hz, dtype=np.float64))
+    voltages_v = np.atleast_1d(np.asarray(voltages_v, dtype=np.float64))
+
+    if sensitivity.ndim != 3:
+        raise ValueError(f"sensitivity must have shape (n_freq, n_volt, num_elements), got {sensitivity.shape}.")
+    n_freq, n_volt, num_elements = sensitivity.shape
+    if cross_talk.shape != (n_freq, n_volt, num_elements, num_elements):
+        raise ValueError(f"cross_talk must have shape {sensitivity.shape + (num_elements,)}, got {cross_talk.shape}.")
+    if frequencies_hz.shape != (n_freq,):
+        raise ValueError(f"frequencies_hz must have shape ({n_freq},), got {frequencies_hz.shape}.")
+    if voltages_v.shape != (n_volt,):
+        raise ValueError(f"voltages_v must have shape ({n_volt},), got {voltages_v.shape}.")
+
+    probe = probe or {}
+    payload = {
+        "version": CALIBRATION_FORMAT_VERSION,
+        "num_elements": num_elements,
+        "frequencies_hz": frequencies_hz,
+        "voltages_v": voltages_v,
+        "sensitivity": sensitivity,
+        "cross_talk": cross_talk,
+        "probe_num_elements": int(probe.get("num_elements", num_elements)),
+        "probe_element_width": float(probe.get("element_width", np.nan)),
+        "probe_element_kerf": float(probe.get("element_kerf", np.nan)),
+        "probe_pitch": float(probe.get("pitch", np.nan)),
+        "meta_json": json.dumps(meta or {}),
+    }
+    np.savez(path, **payload)
+    return path
+
+
+def load_probe_calibration(path):
+    """Load a probe calibration .npz file.
+
+    Args:
+        path: Path to a file written by :func:`save_probe_calibration`.
+
+    Returns:
+        dict: Calibration with keys 'version', 'num_elements',
+        'frequencies_hz', 'voltages_v', 'sensitivity' (n_freq, n_volt, N),
+        'cross_talk' (n_freq, n_volt, N, N), 'probe' (geometry dict) and
+        'meta' (metadata dict).
+    """
+    with np.load(path, allow_pickle=False) as data:
+        required = ("version", "num_elements", "frequencies_hz", "voltages_v", "sensitivity", "cross_talk")
+        missing = [key for key in required if key not in data]
+        if missing:
+            raise KeyError(f"[AOT-biomaps] Calibration file {path!r} is missing keys: {missing}.")
+        calibration = {key: data[key] for key in required}
+        calibration["probe"] = {
+            "num_elements": int(data["probe_num_elements"]) if "probe_num_elements" in data else int(data["num_elements"]),
+            "element_width": float(data["probe_element_width"]) if "probe_element_width" in data else None,
+            "element_kerf": float(data["probe_element_kerf"]) if "probe_element_kerf" in data else None,
+            "pitch": float(data["probe_pitch"]) if "probe_pitch" in data else None,
+        }
+        calibration["meta"] = json.loads(str(data["meta_json"])) if "meta_json" in data else {}
+    return calibration
+
+
+def select_calibration_condition(calibration, f_us, voltage):
+    """Select the calibration condition nearest to a (frequency, voltage) pair.
+
+    Args:
+        calibration: Dict returned by :func:`load_probe_calibration`.
+        f_us: Emission frequency in Hz.
+        voltage: Emission voltage in V.
+
+    Returns:
+        tuple: (sensitivity_map, cross_talk_matrix) with shapes (num_elements,)
+        and (num_elements, num_elements), float64.
+    """
+    frequencies_hz = np.asarray(calibration["frequencies_hz"], dtype=np.float64)
+    voltages_v = np.asarray(calibration["voltages_v"], dtype=np.float64)
+    i_freq = int(np.argmin(np.abs(frequencies_hz - float(f_us))))
+    i_volt = int(np.argmin(np.abs(voltages_v - float(voltage))))
+    sensitivity_map = np.asarray(calibration["sensitivity"][i_freq, i_volt], dtype=np.float64)
+    cross_talk_matrix = np.asarray(calibration["cross_talk"][i_freq, i_volt], dtype=np.float64)
+    return sensitivity_map, cross_talk_matrix
+
+
+def apply_probe_calibration(element_signals, sensitivity_map=None, cross_talk_matrix=None):
+    """Apply per-element sensitivity and cross-talk to element emission signals.
+
+    The emitted signal of element i becomes
+    ``sum_j cross_talk_matrix[i, j] * sensitivity_map[j] * element_signals[j]``.
+    With both maps None the input is returned unchanged (no copy).
+
+    Args:
+        element_signals: Per-element signals, shape (num_elements, n_samples).
+        sensitivity_map: Optional per-element emission sensitivity, shape (num_elements,).
+        cross_talk_matrix: Optional cross-talk matrix, shape (num_elements, num_elements).
+
+    Returns:
+        numpy.ndarray: Calibrated element signals, shape (num_elements, n_samples).
+    """
+    if sensitivity_map is None and cross_talk_matrix is None:
+        return element_signals
+    element_signals = np.asarray(element_signals, dtype=np.float64)
+    num_elements = element_signals.shape[0]
+    if sensitivity_map is not None:
+        sensitivity_map = np.asarray(sensitivity_map, dtype=np.float64)
+        if sensitivity_map.shape != (num_elements,):
+            raise ValueError(f"sensitivity_map must have shape ({num_elements},), got {sensitivity_map.shape}.")
+        element_signals = element_signals * sensitivity_map[:, None]
+    if cross_talk_matrix is not None:
+        cross_talk_matrix = np.asarray(cross_talk_matrix, dtype=np.float64)
+        if cross_talk_matrix.shape != (num_elements, num_elements):
+            raise ValueError(f"cross_talk_matrix must have shape ({num_elements}, {num_elements}), got {cross_talk_matrix.shape}.")
+        element_signals = cross_talk_matrix @ element_signals
+    return element_signals

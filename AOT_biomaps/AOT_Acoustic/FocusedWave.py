@@ -1,6 +1,6 @@
 from ._mainAcoustic import AcousticField
 from .AcousticEnums import WaveType
-from .AcousticTools import get_piezo_to_grid_mapping
+from .AcousticTools import get_piezo_to_grid_mapping, apply_probe_calibration
 
 import os
 import numpy as np
@@ -157,8 +157,13 @@ class FocusedWave(AcousticField):
         else:
             element_signals = tone_burst(1 / dt, f_US, num_cycles, signal_offset=delay_samples)
 
+        # Inactive elements are discarded by the grid mapping anyway; zero them
+        # so cross-talk does not leak their (unused) signal into active elements.
+        element_signals = element_signals * active_mask[:, None]
+
         # Kept for plot_delay (times are in SIMULATION sampling)
         self.delayedSignal = element_signals
+        element_signals = apply_probe_calibration(element_signals, self.sensitivity_map, self.cross_talk_matrix)
 
         # Element -> grid pixel mapping with fractional coverage
         grid_signals = np.zeros((Nx, element_signals.shape[1]))
