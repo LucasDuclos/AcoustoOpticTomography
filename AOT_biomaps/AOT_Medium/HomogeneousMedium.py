@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.ndimage import gaussian_filter
 from AOT_biomaps.AOT_Medium._mainMedium import Medium
 
 # Optional kwave imports
@@ -82,6 +83,17 @@ class HomogeneousMedium(Medium):
             alpha_power = 1.5
             alpha_mode = 'no_absorption'
 
+        # k-Wave's k-space solver is unstable at a sharp air/water discontinuity
+        # (impedance contrast ~3700), which yields NaNs. Smooth the interface over
+        # interface_smoothing grid points when requested (0 = hard interface).
+        smooth_px = int(self.params.acoustic['medium'].get('interface_smoothing', 0))
+        if smooth_px > 0:
+            sigma = max(smooth_px, 1) / 2.0
+            c_map = gaussian_filter(c_map, sigma=sigma, mode='nearest')
+            rho_map = gaussian_filter(rho_map, sigma=sigma, mode='nearest')
+            alpha_coeff_map = gaussian_filter(alpha_coeff_map, sigma=sigma, mode='nearest')
+            BonA_map = gaussian_filter(BonA_map, sigma=sigma, mode='nearest')
+
         # 5. Store medium properties
         self.medium_properties = {
             'sound_speed': c_map,
@@ -118,7 +130,9 @@ class HomogeneousMedium(Medium):
             print("[AOT-biomaps] Warning: kWave is not available. Medium properties stored in medium_properties dictionary.")
 
         # 7. Save variables for later use (SIMULATION grid attributes)
-        self.c_mean = np.mean(c_map[:, 0])
+        # c_mean is taken at the probe center (phantom top row), NOT at the grid
+        # edge: with an air background the edge column is air and would give 343.
+        self.c_mean = float(c_map[Nx // 2, 0])
         self.Nx_reshaped = Nx
         self.Nz_reshaped = Nz
         self.dx_reshaped = dx

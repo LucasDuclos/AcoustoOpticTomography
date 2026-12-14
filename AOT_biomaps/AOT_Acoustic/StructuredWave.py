@@ -330,8 +330,7 @@ class StructuredWave(AcousticField):
             element_signals = tone_burst(1 / dt, f_US, num_cycles, signal_offset=delay_samples)
             element_signals *= w[:, None]
 
-        # delayedSignal keeps the pre-calibration signals so plot_delay still
-        # shows the pure steering delays; the calibrated signals are emitted.
+        # delayedSignal keeps the pre-calibration signals so plot_delay still shows the pure steering delays; the calibrated signals are emitted.
         self.delayedSignal = element_signals
         element_signals = apply_probe_calibration(element_signals, sensitivity_map, self.cross_talk_matrix)
 

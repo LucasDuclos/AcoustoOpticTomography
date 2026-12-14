@@ -151,7 +151,7 @@ class BubbleMedium(Medium):
             print("[AOT-biomaps] Warning: kWave is not available. Medium properties stored in medium_properties dictionary.")
 
         # Save variables for later use (SIMULATION grid attributes)
-        self.c_mean = np.mean(c_map[:, 0])
+        self.c_mean = float(c_map[Nx // 2, 0])
         self.Nx_reshaped = Nx
         self.Nz_reshaped = Nz
         self.dx_reshaped = dx
