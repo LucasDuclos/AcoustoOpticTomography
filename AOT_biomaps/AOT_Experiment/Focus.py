@@ -53,7 +53,7 @@ class Focus(Experiment):
 
         print("[AOT-biomaps] Experiment is correctly initialized.")
 
-    def generate_acoustic_fields(self, fieldDataPath=None, isGPU=None, GPUdevice=None, tempFieldName="Kwave", nameBlock=None, generation_type="envelope_squarred", show_log=False):
+    def generate_acoustic_fields(self, fieldDataPath=None, isGPU=None, GPUdevice=None, nameBlock=None, generation_type="envelope_squarred", show_log=False):
         """
         Generate a list of focused acoustic fields for each probe element.
         Uses trange to display a progress bar and manages memory.
@@ -62,7 +62,6 @@ class Focus(Experiment):
             fieldDataPath (str): Path to save generated fields.
             isGPU (bool): Whether to use GPU for field generation. (Default is None, which uses CPU.)
             GPUdevice (int): The GPU device to use for field generation. (Default is None, which uses the default GPU.)
-            tempFieldName (str): Name for the temporary field files.
             nameBlock (str): Optional name for the h5 file format.
             generation_type (str): The type of field generation to perform.
             show_log (bool): If True, displays progress logs.
@@ -94,14 +93,14 @@ class Focus(Experiment):
                 except Exception as e:
                     progress_bar.set_postfix_str(f"Error loading field -> Generating field - {field_name}")
                     focused_wave = FocusedWave(params=self.params, focal_line=x_k, medium=self.medium)
-                    focused_wave.generate_field(isGPU=isGPU, GPUdevice=GPUdevice, tempFieldName=tempFieldName, generation_type=generation_type, show_log=show_log)
+                    focused_wave.generate_field(isGPU=isGPU, GPUdevice=GPUdevice, generation_type=generation_type, show_log=show_log)
                     if not os.path.exists(pathField):
                         os.makedirs(os.path.dirname(pathField), exist_ok=True)
                         focused_wave.save_field(fieldDataPath)
             else:
                 progress_bar.set_postfix_str(f"Generating field - {field_name}")
                 focused_wave = FocusedWave(params=self.params, focal_line=x_k, medium=self.medium)
-                focused_wave.generate_field(isGPU=isGPU, GPUdevice=GPUdevice, tempFieldName=tempFieldName, generation_type=generation_type, show_log=show_log)
+                focused_wave.generate_field(isGPU=isGPU, GPUdevice=GPUdevice, generation_type=generation_type, show_log=show_log)
                 if pathField is not None:
                     os.makedirs(os.path.dirname(pathField), exist_ok=True)
                     focused_wave.save_field(fieldDataPath)

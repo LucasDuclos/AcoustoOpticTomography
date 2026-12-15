@@ -3,7 +3,7 @@ from __future__ import annotations
 from AOT_biomaps.Config import config
 from ._mainAcoustic import KWAVE_AVAILABLE, AcousticField
 from .AcousticEnums import TypeSim, WaveType, ApodType
-from .AcousticTools import detect_space_0_and_space_1, get_angle, get_frequency, format_angle, compute_field_numba, get_piezo_to_grid_mapping, tukey_window, apply_probe_calibration
+from .AcousticTools import detect_space_0_and_space_1, get_angle, get_frequency, format_angle, compute_field_numba, get_piezo_to_grid_mapping, tukey_window, apply_probe_calibration, apply_fractional_delays
 
 import os
 import numpy as np
@@ -310,25 +310,23 @@ class StructuredWave(AcousticField):
 
         element_indices = np.arange(num_elements) - (num_elements - 1) / 2.0
         delay_sec = element_indices * pitch * np.sin(np.deg2rad(self.angle)) / c0
-
-        delay_samples = np.round(delay_sec / dt).astype(int)
-        delay_samples = delay_samples - np.min(delay_samples) + 10
+        # Sub-sample delays: keep a 10-sample head start, but do NOT round to
+        # integer samples -- quantizing to dt collapses the steering law onto a
+        # few delay values at coarse CFL (at worst a single one, which cancels
+        # the steering angle entirely).
+        delay_sec = delay_sec - np.min(delay_sec) + 10 * dt
 
         apod_window = self._get_apod_window(num_elements)
         w = apod_window * active_mask
 
         if burst is not None:
-            burst_sig = np.asarray(burst)
-            num_time_steps = len(burst_sig) + np.max(delay_samples) + 20
-            element_signals = np.zeros((num_elements, num_time_steps))
-            for i in range(num_elements):
-                if not active_mask[i]:
-                    continue
-                shift = delay_samples[i]
-                element_signals[i, shift:shift + len(burst_sig)] = burst_sig * w[i]
+            base_sig = np.asarray(burst, dtype=np.float64).ravel()
         else:
-            element_signals = tone_burst(1 / dt, f_US, num_cycles, signal_offset=delay_samples)
-            element_signals *= w[:, None]
+            base_sig = np.asarray(tone_burst(1 / dt, f_US, num_cycles)).squeeze().astype(np.float64)
+
+        # Exact band-limited fractional delay per element (FFT phase ramp).
+        element_signals = apply_fractional_delays(base_sig, dt, delay_sec)
+        element_signals *= w[:, None]
 
         # delayedSignal keeps the pre-calibration signals so plot_delay still shows the pure steering delays; the calibrated signals are emitted.
         self.delayedSignal = element_signals

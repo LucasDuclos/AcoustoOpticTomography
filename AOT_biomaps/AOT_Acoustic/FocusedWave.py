@@ -1,6 +1,6 @@
 from ._mainAcoustic import AcousticField
 from .AcousticEnums import WaveType
-from .AcousticTools import get_piezo_to_grid_mapping, apply_probe_calibration
+from .AcousticTools import get_piezo_to_grid_mapping, apply_probe_calibration, apply_fractional_delays
 
 import os
 import numpy as np
@@ -139,23 +139,23 @@ class FocusedWave(AcousticField):
         if not np.any(active_mask):
             return source
 
-        # Delays: the farthest active element emits first
+        # Delays: the farthest active element emits first. Sub-sample delays
+        # (no rounding to integer samples): quantizing to dt destroys the
+        # focusing law at coarse CFL.
         delays_sec = (np.max(distances[active_mask == 1]) - distances) / c0
-        delay_samples = np.round(np.maximum(delays_sec, 0.0) / dt).astype(int)
-        delay_samples = delay_samples - np.min(delay_samples[active_mask == 1]) + 10
+        delays_sec = np.maximum(delays_sec, 0.0)
+        delays_sec = delays_sec - np.min(delays_sec[active_mask == 1]) + 10 * dt
 
         # Emission waveform: explicit burst > custom_burst > tone_burst
         burst_sig = burst if burst is not None else getattr(self, 'custom_burst', None)
 
         if burst_sig is not None:
-            burst_sig = np.asarray(burst_sig)
-            num_time_steps = len(burst_sig) + int(np.max(delay_samples)) + 20
-            element_signals = np.zeros((num_elements, num_time_steps))
-            for i in range(num_elements):
-                shift = int(delay_samples[i])
-                element_signals[i, shift:shift + len(burst_sig)] = burst_sig
+            base_sig = np.asarray(burst_sig, dtype=np.float64).ravel()
         else:
-            element_signals = tone_burst(1 / dt, f_US, num_cycles, signal_offset=delay_samples)
+            base_sig = np.asarray(tone_burst(1 / dt, f_US, num_cycles)).squeeze().astype(np.float64)
+
+        # Exact band-limited fractional delay per element (FFT phase ramp).
+        element_signals = apply_fractional_delays(base_sig, dt, delays_sec)
 
         # Inactive elements are discarded by the grid mapping anyway; zero them
         # so cross-talk does not leak their (unused) signal into active elements.

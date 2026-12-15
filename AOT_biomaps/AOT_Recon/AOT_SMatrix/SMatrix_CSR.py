@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import gc
 import warnings
 import numpy as np
 from tqdm import trange
@@ -654,11 +655,13 @@ class SMatrix_CSR(SMatrix):
 
             return row_sums, col_sums
         
-    def physical_truncate(self, time_range=None, time_decimate=1, space_range=None, space_decimate=None, recompute_norm=True, verbose=True):
+    def physical_truncate(self, time_range=None, time_decimate=1, space_range=None, space_decimate=None, recompute_norm=True, show_logs=True, verbose=None):
         """
         Physically truncates the CSR matrix in time (T) and space (X, Z).
         Fully vectorized, runs on GPU (CuPy) or CPU (NumPy).
         """
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         if self.row_ptr is None and self.row_ptr_gpu is None:
             raise ValueError("[AOT-biomaps] CSR matrix not loaded.")
         if self._is_virtual_truncated():
@@ -785,15 +788,19 @@ class SMatrix_CSR(SMatrix):
 
         if recompute_norm:
             self.compute_norm_factor()
-        if verbose:
+        if show_logs:
             print(f"[AOT-biomaps] CSR physical truncation: T {old_T}->{self.T}, "
                 f"Z {old_Z}->{self.Z}, X {old_X}->{self.X}, nnz {new_total_nnz}")
 
-    def virtual_truncate(self, time_range=None, time_decimate=1, space_range=None, verbose=True):
+    def virtual_truncate(self, time_range=None, time_decimate=1, space_range=None, field_indices=None, show_logs=True, verbose=None):
         """
         Virtual truncation: A stays untouched in memory, only active indices are stored.
-        A_eff = phi_t . A . phi_s^T is applied on the vectors inside the projections.
+        A_eff = phi_f . phi_t . A . phi_s^T is applied on the vectors inside the projections.
+
+        phi_f: field selection (N_full -> N_eff) via `field_indices` (list of indices).
         """
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         if self.row_ptr_gpu is None and self.row_ptr is None:
             raise ValueError("[AOT-biomaps] CSR matrix not loaded.")
 
@@ -802,7 +809,20 @@ class SMatrix_CSR(SMatrix):
             self._full_N, self._full_T = self.N, self.T
             self._full_Z, self._full_X = self.Z, self.X
 
-        # Time mask
+        # --- Field selection (phi_f) ---
+        if field_indices is None:
+            field_indices = np.arange(self._full_N)
+        field_indices = np.asarray(field_indices, dtype=np.int64)
+        if field_indices.size == 0:
+            raise ValueError("[AOT-biomaps] No field remaining.")
+        if field_indices.max() >= self._full_N or field_indices.min() < 0:
+            raise ValueError(f"[AOT-biomaps] field_indices out of range [0, {self._full_N}).")
+        # Reject duplicate indices (keep order as given)
+        if np.unique(field_indices).size != field_indices.size:
+            raise ValueError("[AOT-biomaps] field_indices contains duplicates.")
+        self._vf_field_indices = field_indices
+
+        # --- Time mask ---
         time_mask = np.ones(self._full_T, dtype=bool)
         if time_decimate > 1:
             time_mask &= (np.arange(self._full_T) % time_decimate == 0)
@@ -811,11 +831,15 @@ class SMatrix_CSR(SMatrix):
         if not time_mask.any():
             raise ValueError("[AOT-biomaps] No time samples remaining.")
 
-        # Active physical rows (row = n*T + t), order preserved
         self._vt_time_mask = time_mask
-        self._vt_active_rows = np.flatnonzero(np.tile(time_mask, self._full_N)).astype(np.int32)
+        t_idx = np.flatnonzero(time_mask)  # active time indices
 
-        # Space mask
+        # Active physical rows (row = n*T_full + t)
+        # Ordering: field first, then time (consistent with row layout = n*T + t)
+        # rows[f*T_eff + k] = field_indices[f] * T_full + t_idx[k]
+        self._vt_active_rows = (field_indices[:, None] * self._full_T + t_idx[None, :]).ravel().astype(np.int32)
+
+        # --- Space mask ---
         if space_range is not None:
             xs, xe = space_range.get("X", (0, self._full_X))
             zs, ze = space_range.get("Z", (0, self._full_Z))
@@ -826,42 +850,114 @@ class SMatrix_CSR(SMatrix):
             self._vs_active_cols = None
             self._vs_box = None
 
-        # GPU index arrays
+        # --- GPU index arrays ---
         if CUPY_AVAILABLE and check_gpu_available(self):
             with cp.cuda.Device(self.gpu_index):
                 self._vt_active_rows_gpu = cp.asarray(self._vt_active_rows)
                 self._vs_active_cols_gpu = (cp.asarray(self._vs_active_cols)
                                             if self._vs_active_cols is not None else None)
 
-        # Swap the public dims to effective values (optimizers read these)
+        # --- Swap the public dims to effective values (optimizers read these) ---
+        self.N = int(field_indices.size)
         self.T = int(time_mask.sum())
         if self._vs_active_cols is not None:
             self.Z, self.X = ze - zs, xe - xs
         else:
             self.Z, self.X = self._full_Z, self._full_X
 
-        if verbose:
-            print(f"[AOT-biomaps] Virtual truncation active: T {self._full_T} -> {self.T}, "
-                f"N {self.N}, Z {self.Z}, X {self.X} (matrix data untouched)")
+        if show_logs:
+            print(f"[AOT-biomaps] Virtual truncation active: N {self._full_N} -> {self.N}, "
+                f"T {self._full_T} -> {self.T}, "
+                f"Z {self.Z}, X {self.X} (matrix data untouched)")
 
-    def untruncate(self, verbose=True):
+    def untruncate(self, show_logs=True, verbose=None):
         """Cancel the virtual truncation. A is already in memory, nothing to reload."""
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         self._vt_time_mask = None
         self._vt_active_rows = None
         self._vt_active_rows_gpu = None
         self._vs_active_cols = None
         self._vs_active_cols_gpu = None
+        self._vf_field_indices = None
         if hasattr(self, "_full_T"):
             self.N, self.T = self._full_N, self._full_T
             self.Z, self.X = self._full_Z, self._full_X
             for a in ("_full_N", "_full_T", "_full_Z", "_full_X"): 
                 delattr(self, a) 
-        if verbose:
+        if show_logs:
             print("[AOT-biomaps] Virtual truncation removed. Full matrix active.")
 
     def _is_virtual_truncated(self):
         return getattr(self, "_vt_time_mask", None) is not None
-    
+
+    def crop_to_effective(self, image: np.ndarray) -> np.ndarray:
+        """Crop a full-size (Z_full, X_full) image to the effective geometry.
+        Handles both virtual and physical spatial truncation."""
+        Zf, Xf = image.shape
+
+        # Virtual spatial truncation
+        if self._is_virtual_truncated() and self._vs_box is not None:
+            zs, ze, xs, xe = self._vs_box
+            return image[zs:ze, xs:xe].copy()
+
+        # Physical spatial truncation
+        pb = getattr(self, "_phys_box", None)
+        if pb is not None:
+            if 'z' in pb:  # space_range crop
+                (zs, ze), (xs, xe) = pb['z'], pb['x']
+                return image[zs:ze, xs:xe].copy()
+            # space_decimate
+            d = pb['dec']
+            return image[::d.get("Z", 1), ::d.get("X", 1)].copy()
+
+        # Sanity check: full case, shapes must already match
+        if (Zf, Xf) != (self.Z, self.X):
+            raise ValueError(
+                f"[AOT-biomaps] Image shape {(Zf, Xf)} matches neither the full "
+                f"geometry nor the effective one {(self.Z, self.X)}.")
+        return image
+
+    def effective_extent(self, Xrange, Zrange):
+        """
+        Return the imshow extent [x0, x1, z1, z0] (same units as Xrange/Zrange)
+        for the effective (virtually or physically spatially truncated) geometry.
+        """
+        x0f, x1f = Xrange[0], Xrange[1]
+        z0f, z1f = Zrange[0], Zrange[1]
+
+        # Virtual spatial truncation
+        if self._is_virtual_truncated() and getattr(self, '_vs_box', None) is not None:
+            zs, ze, xs, xe = self._vs_box
+            Zf, Xf = self._full_Z, self._full_X
+            dx = (x1f - x0f) / Xf
+            dz = (z1f - z0f) / Zf
+            return [x0f + xs * dx, x0f + xe * dx,
+                    z0f + ze * dz, z0f + zs * dz]
+
+        # Physical spatial truncation
+        pb = getattr(self, '_phys_box', None)
+        if pb is not None:
+            if 'z' in pb:  # space_range crop
+                (zs, ze), (xs, xe) = pb['z'], pb['x']
+                Zf, Xf = pb['Zf'], pb['Xf']
+                dx = (x1f - x0f) / Xf
+                dz = (z1f - z0f) / Zf
+                return [x0f + xs * dx, x0f + xe * dx,
+                        z0f + ze * dz, z0f + zs * dz]
+            # space_decimate: same physical extent (subsampled grid)
+            return [x0f, x1f, z1f, z0f]
+
+        # No spatial truncation: full extent
+        return [x0f, x1f, z1f, z0f]
+
+    def _transfer_gpu(self, arr, target_dtype):
+        """Transfert CPU->GPU sans copie superflue si le dtype est déjà correct."""
+        g = cp.asarray(arr)
+        if g.dtype != target_dtype:
+            g = g.astype(target_dtype)
+        return g
+
     def to_gpu(self, gpu_index=0):
         """
         Transfer the CSR matrix from CPU RAM to GPU VRAM (reversible with to_cpu).
@@ -878,17 +974,22 @@ class SMatrix_CSR(SMatrix):
         self.load_module()  # compile/load AOT_biomaps_kernels if not already loaded
         cp_dtype = self._get_cp_dtype()
         with cp.cuda.Device(self.gpu_index):
-            # Force the exact dtypes expected by the CUDA kernels
-            self.values_gpu = cp.asarray(self.h_values).astype(cp_dtype)
-            self.col_ind_gpu = cp.asarray(self.h_col_ind).astype(cp.uint32)
-            self.row_ptr_gpu = cp.asarray(self.row_ptr).astype(cp.int64)
+            # Force the exact dtypes expected by the CUDA kernels.
+            # _transfer_gpu avoids the extra .astype() copy when the dtype
+            # already matches, and _release_pool() between big transfers
+            # returns the pool blocks of freed temporaries to the driver.
+            self.values_gpu = self._transfer_gpu(self.h_values, cp_dtype)
+            self._release_pool()
+            self.col_ind_gpu = self._transfer_gpu(self.h_col_ind, cp.uint32)
+            self._release_pool()
+            self.row_ptr_gpu = self._transfer_gpu(self.row_ptr, cp.int64)
             if self.norm_factor_inv is not None:
                 self.norm_factor_inv_gpu = cp.asarray(self.norm_factor_inv)
             # Release the CPU copies (single residence on GPU)
             self.h_values, self.h_col_ind = None, None
             self.scipy_csr = None
             self._release_pool()
-        
+
 
     def to_cpu(self):
         """Transfer the CSR matrix from GPU VRAM to CPU RAM (reversible with to_gpu)."""
@@ -907,3 +1008,453 @@ class SMatrix_CSR(SMatrix):
                                     shape=(int(self.N * self.T), int(self.Z * self.X)))
         self._free_specific()
         self.device = 'cpu'
+
+    def allocate_on_the_fly(
+        self,
+        generation_type: str = "envelope_squared",
+        show_log: bool = False,
+        backend: str = "python",
+        keep_on_gpu: bool = False,
+        checkpoint_dir: Optional[str] = None,
+        checkpoint_every: int = 50,
+        vram_fraction: float = 0.95,
+        accumulate_max_bytes: Optional[int] = None,
+        host_staging_fraction: float = 1.0 / 16.0,
+    ):
+        """
+        Simulates the k-Wave fields on the fly, extracts the non-zero coefficients on GPU,
+        saves a lightweight checkpoint every `checkpoint_every` fields,
+        then assembles and normalizes the CSR matrix.
+
+        Fields are produced by `experiment.stream_acoustic_fields`; the streaming
+        memory parameters (`vram_fraction`, `accumulate_max_bytes`,
+        `host_staging_fraction`) are forwarded to it unchanged.
+        """
+        if self.isComplexSMatrix:
+            raise NotImplementedError("[AOT-biomaps] On-the-fly SMatrix is currently only supported for REAL matrices.")
+        if not (CUPY_AVAILABLE and check_gpu_available(self)):
+            raise RuntimeError("[AOT-biomaps] On-the-fly SMatrix generation requires a CUDA GPU and CuPy.")
+
+        self.load_module()
+        thr_rel = np.float32(self.relative_threshold)
+        threads = 256
+
+        count_kernel = self.sparse_mod.get_function("count_nnz_rows_kernel__REAL")
+        csr_fill_kernel = self.sparse_mod.get_function("fill_kernel__CSR__REAL")
+
+        N_patterns = len(self.experiment.patterns)
+        self.N = N_patterns
+
+        field_vals_list = [None] * N_patterns
+        field_cols_list = [None] * N_patterns
+        field_row_ptr_list = [None] * N_patterns
+        start_index = 0
+
+        # --- 1. Reload any existing checkpoint batches ---
+        ckpt_folder = os.path.join(checkpoint_dir, "_ckpt_csr") if checkpoint_dir else None
+        if ckpt_folder and os.path.isdir(ckpt_folder):
+            ckpt_files = sorted([f for f in os.listdir(ckpt_folder) if f.startswith("batch_") and f.endswith(".npz")])
+            for fname in ckpt_files:
+                b_path = os.path.join(ckpt_folder, fname)
+                try:
+                    with np.load(b_path) as data:
+                        b_start, b_end = map(int, data["range"])
+                        if b_start != start_index:
+                            break
+                        if field_row_ptr_list[start_index] is None and start_index < N_patterns:
+                            self.T, self.Z, self.X = map(int, data["shape_TZX"])
+
+                        b_row_nnz = data["row_nnz"]
+                        b_vals = data["vals"]
+                        b_cols = data["cols"]
+
+                        offset = 0
+                        for n_idx in range(b_start, b_end):
+                            r_nnz = b_row_nnz[(n_idx - b_start) * self.T : (n_idx - b_start + 1) * self.T]
+                            r_ptr = np.zeros(self.T + 1, dtype=np.int64)
+                            np.cumsum(r_nnz, dtype=np.int64, out=r_ptr[1:])
+                            count_f = int(r_ptr[-1])
+
+                            field_row_ptr_list[n_idx] = r_ptr
+                            field_vals_list[n_idx] = b_vals[offset : offset + count_f]
+                            field_cols_list[n_idx] = b_cols[offset : offset + count_f]
+                            offset += count_f
+                        start_index = b_end
+                except Exception as e:
+                    print(f"[AOT-biomaps] Warning: Ignoring corrupted checkpoint {fname} ({e})", flush=True)
+                    break
+
+            if start_index > 0:
+                print(f"[AOT-biomaps] Checkpoint restored: {start_index}/{N_patterns} fields loaded from disk.", flush=True)
+
+        if ckpt_folder:
+            os.makedirs(ckpt_folder, exist_ok=True)
+
+        # --- 2. On-the-fly simulation and thresholding of the remaining fields ---
+        if start_index < N_patterns:
+            stream_gen = self.experiment.stream_acoustic_fields(
+                isGPU=True,
+                GPUdevice=self.gpu_index,
+                generation_type=generation_type,
+                show_log=show_log,
+                backend=backend,
+                start_index=start_index,
+                vram_fraction=vram_fraction,
+                accumulate_max_bytes=accumulate_max_bytes,
+                host_staging_fraction=host_staging_fraction,
+            )
+
+            row_nnz = None
+            batch_start = start_index
+            with cp.cuda.Device(self.gpu_index):
+                for n_idx, field_3d in stream_gen:
+                    if row_nnz is None:
+                        self.T, self.Z, self.X = map(int, field_3d.shape)
+                        row_nnz = np.zeros(self.N * self.T, dtype=np.int32)
+
+                    T_cur = self.T
+                    num_cols = self.Z * self.X
+                    grid = ((T_cur + threads - 1) // threads, 1, 1)
+
+                    dense_gpu = cp.ascontiguousarray(cp.asarray(field_3d, dtype=cp.float32).reshape(T_cur, num_cols))
+                    row_nnz_f_gpu = cp.zeros(T_cur, dtype=cp.int32)
+
+                    count_kernel(
+                        grid=grid,
+                        block=(threads, 1, 1),
+                        args=[dense_gpu, row_nnz_f_gpu, np.int32(T_cur), np.int32(num_cols), thr_rel],
+                    )
+
+                    local_row_ptr_gpu = cp.zeros(T_cur + 1, dtype=cp.int64)
+                    cp.cumsum(row_nnz_f_gpu, dtype=cp.int64, out=local_row_ptr_gpu[1:])
+                    nnz_f = int(local_row_ptr_gpu[-1].get())
+
+                    row_nnz_f_cpu = cp.asnumpy(row_nnz_f_gpu)
+                    row_nnz[n_idx * T_cur : (n_idx + 1) * T_cur] = row_nnz_f_cpu
+                    field_row_ptr_list[n_idx] = cp.asnumpy(local_row_ptr_gpu)
+
+                    if nnz_f > 0:
+                        cols_f_gpu = cp.empty(nnz_f, dtype=cp.uint32)
+                        vals_f_gpu = cp.empty(nnz_f, dtype=cp.float32)
+
+                        csr_fill_kernel(
+                            grid=grid,
+                            block=(threads, 1, 1),
+                            args=[
+                                dense_gpu,
+                                local_row_ptr_gpu,
+                                cols_f_gpu,
+                                vals_f_gpu,
+                                np.int32(T_cur),
+                                np.int32(num_cols),
+                                thr_rel,
+                                np.int64(nnz_f),
+                            ],
+                        )
+                        cp.cuda.Stream.null.synchronize()
+
+                        field_vals_list[n_idx] = cp.asnumpy(vals_f_gpu)
+                        field_cols_list[n_idx] = cp.asnumpy(cols_f_gpu)
+                        del cols_f_gpu, vals_f_gpu
+                    else:
+                        field_vals_list[n_idx] = np.empty(0, dtype=np.float32)
+                        field_cols_list[n_idx] = np.empty(0, dtype=np.uint32)
+
+                    del dense_gpu, row_nnz_f_gpu, local_row_ptr_gpu
+
+                    # Save a checkpoint batch every `checkpoint_every` fields
+                    if ckpt_folder and ((n_idx + 1 - batch_start) >= checkpoint_every or (n_idx + 1) == N_patterns):
+                        b_end = n_idx + 1
+                        tmp_ckpt = os.path.join(ckpt_folder, f"batch_{batch_start:04d}_{b_end:04d}.tmp.npz")
+                        fin_ckpt = os.path.join(ckpt_folder, f"batch_{batch_start:04d}_{b_end:04d}.npz")
+                        np.savez(
+                            tmp_ckpt,
+                            range=np.array([batch_start, b_end], dtype=np.int32),
+                            shape_TZX=np.array([self.T, self.Z, self.X], dtype=np.int32),
+                            row_nnz=row_nnz[batch_start * T_cur : b_end * T_cur],
+                            vals=np.concatenate(field_vals_list[batch_start:b_end]),
+                            cols=np.concatenate(field_cols_list[batch_start:b_end]),
+                        )
+                        os.replace(tmp_ckpt, fin_ckpt)
+                        batch_start = b_end
+
+                self._release_pool()
+
+        # --- 3. CSR assembly and normalization ---
+        num_rows = int(self.N * self.T)
+        num_cols = int(self.Z * self.X)
+
+        self.row_ptr = np.zeros(num_rows + 1, dtype=np.int64)
+        for n_idx in trange(self.N, desc="[AOT-biomaps] Assembling CSR SMatrix"):
+            r_ptr = field_row_ptr_list[n_idx]
+            counts = np.diff(r_ptr)
+            self.row_ptr[n_idx * self.T + 1 : (n_idx + 1) * self.T + 1] = \
+                self.row_ptr[n_idx * self.T] + np.cumsum(counts, dtype=np.int64)
+
+        self.total_nnz = int(self.row_ptr[-1])
+
+        if self.total_nnz > 0:
+            self.h_values = np.concatenate(field_vals_list).astype(self._get_dtype(), copy=False)
+            self.h_col_ind = np.concatenate(field_cols_list).astype(np.uint32, copy=False)
+        else:
+            self.h_values = np.empty(0, dtype=self._get_dtype())
+            self.h_col_ind = np.empty(0, dtype=np.uint32)
+
+        # Release the per-field buffers
+        field_vals_list = None
+        field_cols_list = None
+        field_row_ptr_list = None
+
+        from scipy.sparse import csr_matrix
+        self.scipy_csr = csr_matrix((self.h_values, self.h_col_ind, self.row_ptr),
+                                    shape=(num_rows, num_cols))
+
+        # Normalize by the global max and recompute the column norm factors
+        self.normalize_matrix()
+
+        if keep_on_gpu:
+            self.to_gpu(self.gpu_index)
+
+        gc.collect()
+
+    def rethreshold(self, relative_threshold=None, target_density=None, target_size_gb=None,
+                    sample_rows=4096, max_sample_entries=30_000_000,
+                    recompute_norm=True, save_path=None, show_logs=True):
+        """
+        Re-sparsify an already-built CSR matrix in place.
+
+        Exactly ONE of the following targets must be provided:
+            relative_threshold : float
+                New per-row relative threshold (same semantics as at build time).
+                Entries with |v| <= threshold * row_max(|v|) are dropped.
+            target_density : float
+                Desired final density in PERCENT (e.g. 2.0 for 2%).
+            target_size_gb : float
+                Desired final size in GB (values + colinds).
+                The per-row threshold is calibrated automatically by sampling.
+
+        Processing stays on whatever device currently holds the matrix (GPU or CPU).
+        Peak memory = old + new arrays on that device; a pre-flight check on GPU
+        refuses to start if the pair cannot fit in free VRAM.
+        """
+        targets = [relative_threshold, target_density, target_size_gb]
+        n_given = sum(t is not None for t in targets)
+        if n_given != 1:
+            raise ValueError("[AOT-biomaps] rethreshold: provide exactly one of "
+                             "relative_threshold, target_density, target_size_gb.")
+
+        on_gpu = (self.values_gpu is not None) and CUPY_AVAILABLE and check_gpu_available(self)
+        if self.h_values is None and self.values_gpu is None:
+            raise RuntimeError("[AOT-biomaps] rethreshold: no CSR matrix loaded.")
+
+        xp = cp if on_gpu else np
+        values = self.values_gpu if on_gpu else self.h_values
+        colinds = self.col_ind_gpu if on_gpu else self.h_col_ind
+        row_ptr = self.row_ptr_gpu if on_gpu else self.row_ptr
+
+        virt = self._is_virtual_truncated()
+        num_rows = int(self._full_N * self._full_T) if virt else int(self.N * self.T)
+        num_cols = int(self._full_Z * self._full_X) if virt else int(self.Z * self.X)
+        total_elements = num_rows * num_cols
+        nnz = int(row_ptr[-1])
+
+        if on_gpu:
+            with cp.cuda.Device(self.gpu_index):
+                # Pre-flight: the new matrix must fit ALONGSIDE the old one in VRAM.
+                free_bytes, _total_bytes = cp.cuda.runtime.memGetInfo()
+                old_gb = (values.nbytes + colinds.nbytes) / 1e9
+                est_new_gb = target_size_gb if target_size_gb is not None else old_gb  # worst case
+                if (est_new_gb + old_gb) > (free_bytes / 1e9):
+                    raise RuntimeError(
+                        f"[AOT-biomaps] rethreshold: peak VRAM would be ~{old_gb + est_new_gb:.1f} GB "
+                        f"(old {old_gb:.1f} + new {est_new_gb:.1f}) but only {free_bytes/1e9:.1f} GB free. "
+                        f"Move the matrix to CPU (to_cpu()) first, then re-threshold on a RAM-rich machine.")
+
+        row_counts = row_ptr[1:] - row_ptr[:-1]
+        abs_vals = xp.abs(values).astype(xp.float32)
+
+        # Per-row max: entries of a row are contiguous in CSR, so a segmented
+        # reduceat over the non-empty rows gives the exact row maxima.
+        nonempty = row_counts > 0
+        row_max = xp.zeros(num_rows, dtype=xp.float32)
+        if int(xp.sum(nonempty)) > 0:
+            starts_ne = row_ptr[:-1][nonempty].astype(xp.int64)
+            try:
+                row_max[nonempty] = xp.maximum.reduceat(abs_vals, starts_ne)
+            except (AttributeError, TypeError, NotImplementedError):
+                # Fallback (backend without reduceat): compute on host.
+                row_max_np = np.zeros(num_rows, dtype=np.float32)
+                ne_np = cp.asnumpy(nonempty) if on_gpu else np.asarray(nonempty)
+                row_max_np[ne_np] = np.maximum.reduceat(
+                    cp.asnumpy(abs_vals) if on_gpu else np.asarray(abs_vals),
+                    np.asarray(cp.asnumpy(starts_ne) if on_gpu else starts_ne))
+                row_max = cp.asarray(row_max_np) if on_gpu else row_max_np
+
+        # Entry -> row index (CSR rows are contiguous)
+        row_idx = xp.searchsorted(row_ptr, xp.arange(nnz, dtype=row_ptr.dtype), side='right') - 1
+
+        # ------------------------------------------------------------------
+        # Calibration (density / size targets only): sample random rows,
+        # collect ratios |v|/row_max, invert the survival curve.
+        # ------------------------------------------------------------------
+        def _calibrate():
+            rng = np.random.default_rng(0)
+            ne_rows = np.flatnonzero(cp.asnumpy(row_counts) if on_gpu else np.asarray(row_counts))
+            if ne_rows.size == 0:
+                raise RuntimeError("[AOT-biomaps] rethreshold: all rows are empty.")
+            n_sample = int(min(sample_rows, ne_rows.size))
+            sampled = rng.choice(ne_rows, size=n_sample, replace=False)
+
+            ratios = []
+            sampled_nnz = 0
+            for r in trange(n_sample, desc="[AOT-biomaps] rethreshold: sampling",
+                            disable=not show_logs):
+                s, e = int(row_ptr[r]), int(row_ptr[r + 1])
+                v = abs_vals[s:e]
+                if v.size == 0:
+                    continue
+                rm = float(cp.asnumpy(row_max[r])) if on_gpu else float(row_max[r])
+                ratios.append((cp.asnumpy(v) if on_gpu else np.asarray(v)) / max(rm, 1e-30))
+                sampled_nnz += int(v.size)
+
+            ratios = np.concatenate(ratios) if ratios else np.zeros(0)
+            if ratios.size > max_sample_entries:
+                ratios = ratios[:: int(np.ceil(ratios.size / max_sample_entries))]
+            ratios.sort()
+            if ratios.size == 0:
+                raise RuntimeError("[AOT-biomaps] rethreshold: sampled rows contain no entries.")
+
+            est_nnz_total = (sampled_nnz / max(1, n_sample)) * num_rows
+            if target_density is not None:
+                nnz_target = (target_density / 100.0) * total_elements
+            else:  # target_size_gb: 4B values + 4B colinds per entry
+                nnz_target = (target_size_gb * 1e9) / 8.0
+
+            keep_frac = np.clip(nnz_target / max(est_nnz_total, 1.0), 0.0, 1.0)
+            idx = int(np.floor((1.0 - keep_frac) * ratios.size))
+            idx = min(max(idx, 0), ratios.size - 1)
+            thr_calibrated = float(min(ratios[idx], 0.999999))
+
+            if show_logs:
+                print(f"[AOT-biomaps] rethreshold: calibrated threshold = {thr_calibrated:.4g} "
+                      f"(keep ~{keep_frac*100:.1f}% of ~{est_nnz_total/1e9:.2f}G nnz)")
+            return thr_calibrated
+
+        if relative_threshold is None:
+            relative_threshold = _calibrate()
+        _calibrate = None  # release the closure
+
+        # ------------------------------------------------------------------
+        # Apply the per-row threshold and rebuild the CSR arrays
+        # ------------------------------------------------------------------
+        with (cp.cuda.Device(self.gpu_index) if on_gpu else contextlib.nullcontext()):
+            mask = abs_vals > (np.float32(relative_threshold) * row_max[row_idx])
+            new_counts = xp.bincount(row_idx[mask], minlength=num_rows).astype(xp.int64)
+            new_row_ptr = xp.zeros(num_rows + 1, dtype=xp.int64)
+            xp.cumsum(new_counts, out=new_row_ptr[1:])
+            new_total_nnz = int(new_row_ptr[-1])
+            if new_total_nnz == 0:
+                raise ValueError("[AOT-biomaps] rethreshold: threshold too aggressive, nothing survives.")
+
+            new_values = values[mask]
+            new_colinds = colinds[mask].astype(xp.uint32)
+            if on_gpu:
+                cp.cuda.Stream.null.synchronize()
+
+        # Install in place
+        if on_gpu:
+            with cp.cuda.Device(self.gpu_index):
+                self.values_gpu = cp.ascontiguousarray(new_values)
+                self.col_ind_gpu = cp.ascontiguousarray(new_colinds)
+                self.row_ptr_gpu = cp.ascontiguousarray(new_row_ptr)
+                self.row_ptr = cp.asnumpy(new_row_ptr)
+                self.h_values = None
+                self.h_col_ind = None
+                self.scipy_csr = None
+                self.norm_factor_inv_gpu = None
+                self.norm_factor_inv = None
+                self._release_pool()
+        else:
+            from scipy.sparse import csr_matrix
+            self.h_values = np.ascontiguousarray(new_values)
+            self.h_col_ind = np.ascontiguousarray(new_colinds)
+            self.row_ptr = np.ascontiguousarray(new_row_ptr)
+            self.values_gpu = None
+            self.col_ind_gpu = None
+            self.row_ptr_gpu = None
+            self.scipy_csr = csr_matrix((self.h_values, self.h_col_ind, self.row_ptr),
+                                        shape=(num_rows, num_cols))
+            self.norm_factor_inv = None
+            self.norm_factor_inv_gpu = None
+            self.device = 'cpu'
+
+        self.total_nnz = new_total_nnz
+
+        if recompute_norm:
+            self.compute_norm_factor()
+
+        if show_logs:
+            print(f"[AOT-biomaps] rethreshold: done. nnz {nnz} -> {new_total_nnz} "
+                  f"(~{new_total_nnz*8/1e9:.2f} GB), density {100.0*new_total_nnz/total_elements:.2f}%")
+
+        if save_path is not None:
+            self._save_sparse_matrix(save_path)
+
+        if on_gpu:
+            with cp.cuda.Device(self.gpu_index):
+                gc.collect()
+                self._release_pool()
+                cp.cuda.Stream.null.synchronize()
+
+        return self.get_matrix_size()
+
+    def get_dense_field(self, n, t=None, denormalize=True):
+        """
+        Extract the dense acoustic field image (Z, X) of pattern `n` from the SMatrix.
+
+        Args:
+            n : field/pattern index in [0, N).
+            t : time sample in [0, T). If None, returns the time-integrated
+                energy map sqrt(sum_t |field|^2) (better visual of the pattern).
+
+        Returns:
+            np.ndarray of shape (Z, X): the sparse-approximated acoustic field.
+        """
+        if self._is_virtual_truncated():
+            raise RuntimeError("[AOT-biomaps] Call untruncate() before get_dense_field().")
+        if not (0 <= n < self.N):
+            raise ValueError(f"n must be in [0, {self.N}).")
+
+        on_gpu = (self.values_gpu is not None) and CUPY_AVAILABLE and check_gpu_available(self)
+        xp = cp if on_gpu else np
+        num_rows = self.N * self.T
+
+        if t is not None:
+            if not (0 <= t < self.T):
+                raise ValueError(f"t must be in [0, {self.T}).")
+            e = xp.zeros(num_rows, dtype=xp.float32)
+            e[n * self.T + t] = 1.0
+            img = self.backward_projection(e)
+            if self.isComplexSMatrix:
+                img = img.conj()
+        else:
+            # Energy over time: accumulate |A^H e_t|^2 for each t of this field
+            acc = None
+            for tt in range(self.T):
+                e = xp.zeros(num_rows, dtype=xp.float32)
+                e[n * self.T + tt] = 1.0
+                f = self.backward_projection(e)
+                if self.isComplexSMatrix:
+                    f = f.conj()
+
+                term = xp.abs(f) ** 2
+                if acc is None:
+                    acc = xp.zeros_like(term, dtype=xp.float32)
+                acc += term
+            img = xp.sqrt(acc)
+
+        if denormalize:
+            img = img * getattr(self, "normalization_factor", 1.0)
+
+        img_np = cp.asnumpy(img) if on_gpu else np.asarray(img)
+        return img_np.reshape(self.Z, self.X)   # col index = z*X + x -> reshape (Z, X)

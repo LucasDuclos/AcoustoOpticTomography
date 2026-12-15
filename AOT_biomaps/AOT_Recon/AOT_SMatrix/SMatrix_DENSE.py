@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import gc
 import numpy as np
 from tqdm import trange
 from typing import Optional, Union
@@ -368,6 +370,39 @@ class SMatrix_DENSE(SMatrix):
     def apply_apodization(self, window_vector: Union[np.ndarray, 'cp.ndarray']):
         raise NotImplementedError("Apodization not implemented for DENSE matrix.")
 
+    def compute_norm_factor(self):
+        """Column normalization factor (|A|^T * 1) on the effective (virtually truncated) operator."""
+        virt = self._is_virtual_truncated()
+        full_ZX = self._full_Z * self._full_X if virt else self.Z * self.X
+
+        if check_gpu_available(self) and self.dense_matrix_gpu is not None:
+            with cp.cuda.Device(self.gpu_index):
+                # Layout (T, N, Z, X): sum over (T, N) -> (Z, X) -> ravel = z*X + x
+                col_sums = cp.sum(cp.abs(self.dense_matrix_gpu), axis=(0, 1)).ravel().astype(cp.float32)
+                if virt and self._vs_active_cols_gpu is not None:
+                    col_sums = col_sums[self._vs_active_cols_gpu]
+                self.norm_factor_inv_gpu = (1.0 / (col_sums + 1e-10)).astype(cp.float32)
+                self.norm_factor_inv = cp.asnumpy(self.norm_factor_inv_gpu)
+        else:
+            if self.dense_matrix is None:
+                raise RuntimeError("[AOT-biomaps] DENSE matrix not allocated on CPU.")
+            col_sums = np.sum(np.abs(self.dense_matrix), axis=(0, 1)).ravel().astype(np.float32)
+            if virt and self._vs_active_cols is not None:
+                col_sums = col_sums[self._vs_active_cols]
+            self.norm_factor_inv = (1.0 / (col_sums + 1e-10)).astype(np.float32)
+
+    def compute_density(self) -> float:
+        """Percentage of non-zero entries (100% unless rethreshold() zeroed some)."""
+        if self.dense_matrix is None and self.dense_matrix_gpu is None:
+            raise RuntimeError("[AOT-biomaps] DENSE matrix not allocated yet.")
+        num_rows = int(self.N * self.T)
+        num_cols = int(self.Z * self.X)
+        if check_gpu_available(self) and self.dense_matrix_gpu is not None:
+            nnz = int(cp.count_nonzero(self.dense_matrix_gpu))
+        else:
+            nnz = int(np.count_nonzero(self.dense_matrix))
+        return 100.0 * nnz / (num_rows * num_cols)
+
     def get_matrix_size(self):
         """Get matrix size information."""
         if self.dense_matrix_gpu is not None:
@@ -505,11 +540,13 @@ class SMatrix_DENSE(SMatrix):
 
             return row_sums, col_sums
         
-    def physical_truncate(self, time_range=None, time_decimate=1, space_range=None, space_decimate=None, recompute_norm=True, verbose=True):
+    def physical_truncate(self, time_range=None, time_decimate=1, space_range=None, space_decimate=None, recompute_norm=True, show_logs=True, verbose=None):
         """
         Physically truncates the DENSE matrix in time (T) and space (X, Z).
         Pure slicing, runs on GPU (CuPy) or CPU (NumPy). Layout: (T, N, Z, X).
         """
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         if self.dense_matrix is None and self.dense_matrix_gpu is None:
             raise ValueError("[AOT-biomaps] DENSE matrix not loaded.")
         if self._is_virtual_truncated():
@@ -584,15 +621,19 @@ class SMatrix_DENSE(SMatrix):
 
         if recompute_norm:
             self.compute_norm_factor()
-        if verbose:
+        if show_logs:
             print(f"[AOT-biomaps] DENSE physical truncation: T {old_T}->{self.T}, "
                 f"Z {old_Z}->{self.Z}, X {old_X}->{self.X}")
-                
-    def virtual_truncate(self, time_range=None, time_decimate=1, space_range=None, verbose=True):
+
+    def virtual_truncate(self, time_range=None, time_decimate=1, space_range=None, field_indices=None, show_logs=True, verbose=None):
         """
         Virtual truncation: A stays untouched in memory, only active indices are stored.
-        A_eff = phi_t . A . phi_s^T is applied on the vectors inside the projections.
+        A_eff = phi_f . phi_t . A . phi_s^T is applied on the vectors inside the projections.
+
+        phi_f: field selection (N_full -> N_eff) via `field_indices` (list of indices).
         """
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         if self.dense_matrix_gpu is None and self.dense_matrix is None:
             raise ValueError("[AOT-biomaps] DENSE matrix not loaded.")
 
@@ -601,7 +642,20 @@ class SMatrix_DENSE(SMatrix):
             self._full_N, self._full_T = self.N, self.T
             self._full_Z, self._full_X = self.Z, self.X
 
-        # Time mask
+        # --- Field selection (phi_f) ---
+        if field_indices is None:
+            field_indices = np.arange(self._full_N)
+        field_indices = np.asarray(field_indices, dtype=np.int64)
+        if field_indices.size == 0:
+            raise ValueError("[AOT-biomaps] No field remaining.")
+        if field_indices.max() >= self._full_N or field_indices.min() < 0:
+            raise ValueError(f"[AOT-biomaps] field_indices out of range [0, {self._full_N}).")
+        # Reject duplicate indices (keep order as given)
+        if np.unique(field_indices).size != field_indices.size:
+            raise ValueError("[AOT-biomaps] field_indices contains duplicates.")
+        self._vf_field_indices = field_indices
+
+        # --- Time mask ---
         time_mask = np.ones(self._full_T, dtype=bool)
         if time_decimate > 1:
             time_mask &= (np.arange(self._full_T) % time_decimate == 0)
@@ -610,11 +664,15 @@ class SMatrix_DENSE(SMatrix):
         if not time_mask.any():
             raise ValueError("[AOT-biomaps] No time samples remaining.")
 
-        # Active physical rows (row = n*T + t), order preserved
         self._vt_time_mask = time_mask
-        self._vt_active_rows = np.flatnonzero(np.tile(time_mask, self._full_N)).astype(np.int32)
+        t_idx = np.flatnonzero(time_mask)  # active time indices
 
-        # Space mask
+        # Active physical rows (row = n*T_full + t)
+        # Ordering: field first, then time (consistent with row layout = n*T + t)
+        # rows[f*T_eff + k] = field_indices[f] * T_full + t_idx[k]
+        self._vt_active_rows = (field_indices[:, None] * self._full_T + t_idx[None, :]).ravel().astype(np.int32)
+
+        # --- Space mask ---
         if space_range is not None:
             xs, xe = space_range.get("X", (0, self._full_X))
             zs, ze = space_range.get("Z", (0, self._full_Z))
@@ -625,42 +683,114 @@ class SMatrix_DENSE(SMatrix):
             self._vs_active_cols = None
             self._vs_box = None
 
-        # GPU index arrays
+        # --- GPU index arrays ---
         if CUPY_AVAILABLE and check_gpu_available(self):
             with cp.cuda.Device(self.gpu_index):
                 self._vt_active_rows_gpu = cp.asarray(self._vt_active_rows)
                 self._vs_active_cols_gpu = (cp.asarray(self._vs_active_cols)
                                             if self._vs_active_cols is not None else None)
 
-        # Swap the public dims to effective values (optimizers read these)
+        # --- Swap the public dims to effective values (optimizers read these) ---
+        self.N = int(field_indices.size)
         self.T = int(time_mask.sum())
         if self._vs_active_cols is not None:
             self.Z, self.X = ze - zs, xe - xs
         else:
             self.Z, self.X = self._full_Z, self._full_X
 
-        if verbose:
-            print(f"[AOT-biomaps] Virtual truncation active: T {self._full_T} -> {self.T}, "
-                f"N {self.N}, Z {self.Z}, X {self.X} (matrix data untouched)")
+        if show_logs:
+            print(f"[AOT-biomaps] Virtual truncation active: N {self._full_N} -> {self.N}, "
+                f"T {self._full_T} -> {self.T}, "
+                f"Z {self.Z}, X {self.X} (matrix data untouched)")
 
-    def untruncate(self, verbose=True):
+    def untruncate(self, show_logs=True, verbose=None):
         """Cancel the virtual truncation. A is already in memory, nothing to reload."""
+        if verbose is not None:
+            show_logs = verbose  # deprecated alias, kept for backward compatibility
         self._vt_time_mask = None
         self._vt_active_rows = None
         self._vt_active_rows_gpu = None
         self._vs_active_cols = None
         self._vs_active_cols_gpu = None
+        self._vf_field_indices = None
         if hasattr(self, "_full_T"):
             self.N, self.T = self._full_N, self._full_T
             self.Z, self.X = self._full_Z, self._full_X
-            for a in ("_full_N", "_full_T", "_full_Z", "_full_X"):  
-                delattr(self, a) 
-        if verbose:
+            for a in ("_full_N", "_full_T", "_full_Z", "_full_X"):
+                delattr(self, a)
+        if show_logs:
             print("[AOT-biomaps] Virtual truncation removed. Full matrix active.")
 
     def _is_virtual_truncated(self):
         return getattr(self, "_vt_time_mask", None) is not None
-    
+
+    def crop_to_effective(self, image: np.ndarray) -> np.ndarray:
+        """Crop a full-size (Z_full, X_full) image to the effective geometry.
+        Handles both virtual and physical spatial truncation."""
+        Zf, Xf = image.shape
+
+        # Virtual spatial truncation
+        if self._is_virtual_truncated() and self._vs_box is not None:
+            zs, ze, xs, xe = self._vs_box
+            return image[zs:ze, xs:xe].copy()
+
+        # Physical spatial truncation
+        pb = getattr(self, "_phys_box", None)
+        if pb is not None:
+            if 'z' in pb:  # space_range crop
+                (zs, ze), (xs, xe) = pb['z'], pb['x']
+                return image[zs:ze, xs:xe].copy()
+            # space_decimate
+            d = pb['dec']
+            return image[::d.get("Z", 1), ::d.get("X", 1)].copy()
+
+        # Sanity check: full case, shapes must already match
+        if (Zf, Xf) != (self.Z, self.X):
+            raise ValueError(
+                f"[AOT-biomaps] Image shape {(Zf, Xf)} matches neither the full "
+                f"geometry nor the effective one {(self.Z, self.X)}.")
+        return image
+
+    def effective_extent(self, Xrange, Zrange):
+        """
+        Return the imshow extent [x0, x1, z1, z0] (same units as Xrange/Zrange)
+        for the effective (virtually or physically spatially truncated) geometry.
+        """
+        x0f, x1f = Xrange[0], Xrange[1]
+        z0f, z1f = Zrange[0], Zrange[1]
+
+        # Virtual spatial truncation
+        if self._is_virtual_truncated() and getattr(self, '_vs_box', None) is not None:
+            zs, ze, xs, xe = self._vs_box
+            Zf, Xf = self._full_Z, self._full_X
+            dx = (x1f - x0f) / Xf
+            dz = (z1f - z0f) / Zf
+            return [x0f + xs * dx, x0f + xe * dx,
+                    z0f + ze * dz, z0f + zs * dz]
+
+        # Physical spatial truncation
+        pb = getattr(self, '_phys_box', None)
+        if pb is not None:
+            if 'z' in pb:  # space_range crop
+                (zs, ze), (xs, xe) = pb['z'], pb['x']
+                Zf, Xf = pb['Zf'], pb['Xf']
+                dx = (x1f - x0f) / Xf
+                dz = (z1f - z0f) / Zf
+                return [x0f + xs * dx, x0f + xe * dx,
+                        z0f + ze * dz, z0f + zs * dz]
+            # space_decimate: same physical extent (subsampled grid)
+            return [x0f, x1f, z1f, z0f]
+
+        # No spatial truncation: full extent
+        return [x0f, x1f, z1f, z0f]
+
+    def _transfer_gpu(self, arr, target_dtype):
+        """Transfert CPU->GPU sans copie superflue si le dtype est déjà correct."""
+        g = cp.asarray(arr)
+        if g.dtype != target_dtype:
+            g = g.astype(target_dtype)
+        return g
+
     def to_gpu(self, gpu_index=0):
         """
         Transfer the DENSE matrix from CPU RAM to GPU VRAM (reversible with to_cpu).
@@ -677,15 +807,302 @@ class SMatrix_DENSE(SMatrix):
         self.device = f'gpu:{self.gpu_index}'
         self.load_module()
         with cp.cuda.Device(self.gpu_index):
-            self.dense_matrix_gpu = cp.asarray(self.dense_matrix).astype(self._get_cp_dtype())
+            # _transfer_gpu avoids the extra .astype() copy when the dtype
+            # already matches (peak VRAM = final size instead of ~2x).
+            self.dense_matrix_gpu = self._transfer_gpu(self.dense_matrix, self._get_cp_dtype())
             if self.norm_factor_inv is not None:
                 self.norm_factor_inv_gpu = cp.asarray(self.norm_factor_inv)
             self._release_pool()
-        
+
     def to_cpu(self):
         """Transfer the DENSE matrix from GPU VRAM to CPU RAM (reversible with to_gpu)."""
         if self.dense_matrix_gpu is None:
             return  # already on CPU
-        self.dense_matrix = cp.asnumpy(self.dense_matrix_gpu)
+        with cp.cuda.Device(self.gpu_index):
+            self.dense_matrix = cp.asnumpy(self.dense_matrix_gpu)
+            if self.norm_factor_inv_gpu is not None:
+                self.norm_factor_inv = cp.asnumpy(self.norm_factor_inv_gpu)
         self._free_specific()
         self.device = 'cpu'
+
+    def allocate_on_the_fly(
+        self,
+        generation_type: str = "envelope_squared",
+        show_log: bool = False,
+        backend: str = "python",
+        keep_on_gpu: bool = False,
+        checkpoint_dir: Optional[str] = None,
+        checkpoint_every: int = 50,
+        vram_fraction: float = 0.95,
+        accumulate_max_bytes: Optional[int] = None,
+        host_staging_fraction: float = 1.0 / 16.0,
+    ):
+        """
+        Simulates the k-Wave fields on the fly and fills the DENSE matrix (T, N, Z, X)
+        directly, saving a lightweight checkpoint every `checkpoint_every` fields,
+        then normalizes it. No thresholding is applied (DENSE = full storage).
+
+        Fields are produced by `experiment.stream_acoustic_fields`; the streaming
+        memory parameters (`vram_fraction`, `accumulate_max_bytes`,
+        `host_staging_fraction`) are forwarded to it unchanged. The matrix itself
+        is assembled on the host (one field at a time), so host RAM must hold the
+        full dense matrix.
+        """
+        if self.isComplexSMatrix:
+            raise NotImplementedError("[AOT-biomaps] On-the-fly SMatrix is currently only supported for REAL matrices.")
+        if not (CUPY_AVAILABLE and check_gpu_available(self)):
+            raise RuntimeError("[AOT-biomaps] On-the-fly SMatrix generation requires a CUDA GPU and CuPy.")
+
+        N_patterns = len(self.experiment.patterns)
+        self.N = N_patterns
+
+        dtype = self._get_dtype()
+        dense = None
+        start_index = 0
+
+        # --- 1. Reload any existing checkpoint batches ---
+        ckpt_folder = os.path.join(checkpoint_dir, "_ckpt_dense") if checkpoint_dir else None
+        if ckpt_folder and os.path.isdir(ckpt_folder):
+            ckpt_files = sorted([f for f in os.listdir(ckpt_folder) if f.startswith("batch_") and f.endswith(".npz")])
+            for fname in ckpt_files:
+                b_path = os.path.join(ckpt_folder, fname)
+                try:
+                    with np.load(b_path) as data:
+                        b_start, b_end = map(int, data["range"])
+                        if b_start != start_index:
+                            break
+                        if dense is None:
+                            T_tot, N_tot, Z_tot, X_tot = map(int, data["shape_TNZX"])
+                            self.T, self.Z, self.X = T_tot, Z_tot, X_tot
+                            dense = np.zeros((T_tot, N_tot, Z_tot, X_tot), dtype=dtype)
+                        dense[:, b_start:b_end] = data["dense"]
+                        start_index = b_end
+                except Exception as e:
+                    print(f"[AOT-biomaps] Warning: Ignoring corrupted checkpoint {fname} ({e})", flush=True)
+                    break
+
+            if start_index > 0:
+                print(f"[AOT-biomaps] Checkpoint restored: {start_index}/{N_patterns} fields loaded from disk.", flush=True)
+
+        if ckpt_folder:
+            os.makedirs(ckpt_folder, exist_ok=True)
+
+        # --- 2. On-the-fly simulation, one field at a time ---
+        if start_index < N_patterns:
+            stream_gen = self.experiment.stream_acoustic_fields(
+                isGPU=True,
+                GPUdevice=self.gpu_index,
+                generation_type=generation_type,
+                show_log=show_log,
+                backend=backend,
+                start_index=start_index,
+                vram_fraction=vram_fraction,
+                accumulate_max_bytes=accumulate_max_bytes,
+                host_staging_fraction=host_staging_fraction,
+            )
+
+            batch_start = start_index
+            for n_idx, field_3d in stream_gen:
+                if dense is None:
+                    self.T, self.Z, self.X = map(int, field_3d.shape)
+                    dense = np.zeros((self.T, N_patterns, self.Z, self.X), dtype=dtype)
+
+                dense[:, n_idx] = np.asarray(field_3d, dtype=dtype)
+                del field_3d
+
+                # Save a checkpoint batch every `checkpoint_every` fields
+                if ckpt_folder and ((n_idx + 1 - batch_start) >= checkpoint_every or (n_idx + 1) == N_patterns):
+                    b_end = n_idx + 1
+                    tmp_ckpt = os.path.join(ckpt_folder, f"batch_{batch_start:04d}_{b_end:04d}.tmp.npz")
+                    fin_ckpt = os.path.join(ckpt_folder, f"batch_{batch_start:04d}_{b_end:04d}.npz")
+                    np.savez(
+                        tmp_ckpt,
+                        range=np.array([batch_start, b_end], dtype=np.int32),
+                        shape_TNZX=np.array([self.T, N_patterns, self.Z, self.X], dtype=np.int32),
+                        dense=dense[:, batch_start:b_end],
+                    )
+                    os.replace(tmp_ckpt, fin_ckpt)
+                    batch_start = b_end
+
+        if dense is None:
+            raise RuntimeError("[AOT-biomaps] No field was generated; DENSE matrix stays empty.")
+
+        # --- 3. Install, normalize ---
+        self.dense_matrix = dense
+        self.dense_matrix_gpu = None
+        self.device = 'cpu'
+        self.normalize_matrix()
+
+        if keep_on_gpu:
+            self.to_gpu(self.gpu_index)
+
+        gc.collect()
+
+    def rethreshold(self, relative_threshold=None, target_density=None, target_size_gb=None,
+                    sample_rows=4096, max_sample_entries=30_000_000,
+                    recompute_norm=True, save_path=None, show_logs=True):
+        """
+        Zero (in place) the entries below a per-row relative threshold.
+
+        For a DENSE matrix the storage size is fixed, so `target_size_gb` is
+        rejected as meaningless; `target_density` is interpreted as the desired
+        percentage of NON-ZERO entries (100 - sparsity). Exactly ONE of
+        `relative_threshold` / `target_density` must be provided.
+
+        Rows are processed one field (n) at a time so the temporaries never
+        exceed one field's size, on GPU or CPU.
+        """
+        if target_size_gb is not None:
+            raise ValueError("[AOT-biomaps] rethreshold: target_size_gb is meaningless for a DENSE "
+                             "matrix (storage size is fixed); use relative_threshold or target_density "
+                             "(percent of non-zero entries).")
+        targets = [relative_threshold, target_density]
+        n_given = sum(t is not None for t in targets)
+        if n_given != 1:
+            raise ValueError("[AOT-biomaps] rethreshold: provide exactly one of "
+                             "relative_threshold, target_density.")
+
+        on_gpu = (self.dense_matrix_gpu is not None) and CUPY_AVAILABLE and check_gpu_available(self)
+        if self.dense_matrix is None and self.dense_matrix_gpu is None:
+            raise RuntimeError("[AOT-biomaps] rethreshold: no DENSE matrix loaded.")
+
+        xp = cp if on_gpu else np
+        dense = self.dense_matrix_gpu if on_gpu else self.dense_matrix
+
+        virt = self._is_virtual_truncated()
+        full_N = self._full_N if virt else self.N
+        full_T = self._full_T if virt else self.T
+        full_Z = self._full_Z if virt else self.Z
+        full_X = self._full_X if virt else self.X
+        num_rows = int(full_N * full_T)
+        num_cols = int(full_Z * full_X)
+        total_elements = num_rows * num_cols
+
+        device_ctx = cp.cuda.Device(self.gpu_index) if on_gpu else contextlib.nullcontext()
+        with device_ctx:
+            # --- Per-row max, one field at a time (row = n*T + t) ---
+            row_max = xp.zeros(num_rows, dtype=xp.float32)
+            for n in range(full_N):
+                blk = dense[:, n]                                   # (T, Z, X) view
+                a = xp.abs(blk)                                     # (T, Z, X)
+                m = a.reshape(full_T, full_Z * full_X).max(axis=1)  # (T,)
+                row_max[n * full_T : (n + 1) * full_T] = m
+
+            # --- Calibration (target_density only) ---
+            def _calibrate():
+                rng = np.random.default_rng(0)
+                ne_rows = np.flatnonzero(cp.asnumpy(row_max) > 0) if on_gpu else np.flatnonzero(np.asarray(row_max) > 0)
+                if ne_rows.size == 0:
+                    raise RuntimeError("[AOT-biomaps] rethreshold: all rows are empty.")
+                n_sample = int(min(sample_rows, ne_rows.size))
+                sampled = rng.choice(ne_rows, size=n_sample, replace=False)
+
+                ratios = []
+                sampled_nnz = 0
+                for r in trange(n_sample, desc="[AOT-biomaps] rethreshold: sampling",
+                                disable=not show_logs):
+                    n, t = divmod(int(r), full_T)
+                    v = xp.abs(dense[t, n]).ravel()
+                    rm = float(cp.asnumpy(row_max[r])) if on_gpu else float(row_max[r])
+                    if v.size:
+                        ratios.append((cp.asnumpy(v) if on_gpu else np.asarray(v)) / max(rm, 1e-30))
+                        sampled_nnz += int(v.size)
+
+                ratios = np.concatenate(ratios) if ratios else np.zeros(0)
+                if ratios.size > max_sample_entries:
+                    ratios = ratios[:: int(np.ceil(ratios.size / max_sample_entries))]
+                ratios.sort()
+                if ratios.size == 0:
+                    raise RuntimeError("[AOT-biomaps] rethreshold: sampled rows contain no entries.")
+
+                est_nnz_total = (sampled_nnz / max(1, n_sample)) * num_rows
+                nnz_target = (target_density / 100.0) * total_elements
+                keep_frac = np.clip(nnz_target / max(est_nnz_total, 1.0), 0.0, 1.0)
+                idx = int(np.floor((1.0 - keep_frac) * ratios.size))
+                idx = min(max(idx, 0), ratios.size - 1)
+                thr_calibrated = float(min(ratios[idx], 0.999999))
+
+                if show_logs:
+                    print(f"[AOT-biomaps] rethreshold: calibrated threshold = {thr_calibrated:.4g} "
+                          f"(keep ~{keep_frac*100:.1f}% of ~{est_nnz_total/1e9:.2f}G nnz)")
+                return thr_calibrated
+
+            if relative_threshold is None:
+                relative_threshold = _calibrate()
+            _calibrate = None  # release the closure
+            thr = np.float32(relative_threshold)
+
+            # --- Apply the per-row threshold, one field at a time ---
+            zeroed = 0
+            for n in trange(full_N, desc="[AOT-biomaps] rethreshold: applying",
+                            disable=not show_logs):
+                blk = dense[:, n]                                   # (T, Z, X) view
+                a = xp.abs(blk)
+                a2 = a.reshape(full_T, full_Z * full_X)
+                m = row_max[n * full_T : (n + 1) * full_T]         # (T,)
+                keep = a2 > (thr * m)[:, None]                      # (T, Z*X)
+                zeroed += int(a2.size - xp.count_nonzero(keep))
+                blk.reshape(full_T, full_Z, full_X)[~keep.reshape(full_T, full_Z, full_X)] = 0
+
+            if on_gpu:
+                cp.cuda.Stream.null.synchronize()
+
+        self.norm_factor_inv = None
+        self.norm_factor_inv_gpu = None
+        if not on_gpu:
+            self.device = 'cpu'
+
+        if recompute_norm:
+            self.compute_norm_factor()
+
+        if show_logs:
+            print(f"[AOT-biomaps] rethreshold: done. zeroed {zeroed} entries, "
+                  f"non-zero density now {self.compute_density():.2f}%")
+
+        if save_path is not None:
+            self._save_sparse_matrix(save_path)
+
+        if on_gpu:
+            with cp.cuda.Device(self.gpu_index):
+                gc.collect()
+                self._release_pool()
+                cp.cuda.Stream.null.synchronize()
+
+        return self.get_matrix_size()
+
+    def get_dense_field(self, n, t=None, denormalize=True):
+        """
+        Extract the dense acoustic field image (Z, X) of pattern `n` from the SMatrix.
+
+        Args:
+            n : field/pattern index in [0, N).
+            t : time sample in [0, T). If None, returns the time-integrated
+                energy map sqrt(sum_t |field|^2) (better visual of the pattern).
+
+        Returns:
+            np.ndarray of shape (Z, X): the acoustic field of pattern `n`.
+        """
+        if self._is_virtual_truncated():
+            raise RuntimeError("[AOT-biomaps] Call untruncate() before get_dense_field().")
+        if not (0 <= n < self.N):
+            raise ValueError(f"n must be in [0, {self.N}).")
+
+        on_gpu = (self.dense_matrix_gpu is not None) and CUPY_AVAILABLE and check_gpu_available(self)
+        xp = cp if on_gpu else np
+        dense = self.dense_matrix_gpu if on_gpu else self.dense_matrix
+        if dense is None:
+            raise RuntimeError("[AOT-biomaps] DENSE matrix not loaded.")
+
+        if t is not None:
+            if not (0 <= t < self.T):
+                raise ValueError(f"t must be in [0, {self.T}).")
+            img = dense[t, n]                                   # (Z, X)
+        else:
+            # Energy over time: sqrt(sum_t |field|^2)
+            img = xp.sqrt(xp.sum(xp.abs(dense[:, n]) ** 2, axis=0))  # (Z, X)
+
+        if denormalize:
+            img = img * getattr(self, "normalization_factor", 1.0)
+
+        img_np = cp.asnumpy(img) if on_gpu else np.asarray(img)
+        return np.ascontiguousarray(img_np).reshape(self.Z, self.X)

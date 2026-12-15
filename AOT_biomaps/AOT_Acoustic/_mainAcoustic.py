@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
 import logging
 import math
 import os
@@ -603,6 +604,33 @@ class AcousticField(ABC):
 
         return pml_size, pml_alpha
 
+    def _get_kwave_simulation_options(self):
+        """Return k-Wave solver options, overridable via params.acoustic['kwave_options'].
+
+        Recognized keys: 'use_kspace' (default True), 'smooth_p0' (default True),
+        'smooth_c0' / 'smooth_rho0' (k-Wave internal medium smoothing, off unless
+        set), 'dtype' ('float32' default, or 'float64'). Useful when simulating
+        high-contrast media (e.g. air/water), where float32 + k-space correction
+        can diverge to NaN.
+        """
+        raw = self.params.acoustic.get('kwave_options', {}) or {}
+        options = {
+            "use_kspace": bool(raw.get("use_kspace", True)),
+            "smooth_p0": bool(raw.get("smooth_p0", True)),
+            "dtype": np.float64 if str(raw.get("dtype", "float32")).lower() in ("float64", "double") else np.float32,
+        }
+        for key in ("smooth_c0", "smooth_rho0"):
+            if key in raw:
+                options[key] = bool(raw[key])
+        # Only forward options the installed k-Wave Simulation actually accepts.
+        try:
+            signature = inspect.signature(Simulation.__init__).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.values()):
+                options = {key: value for key, value in options.items() if key in signature}
+        except (TypeError, ValueError):
+            pass
+        return options
+
     def _generate_acoustic_field_KWAVE_2D(
         self,
         burst=None,
@@ -804,7 +832,7 @@ class AcousticField(ABC):
         # ------------------------------------------------------------------
         with cp.cuda.Device(int(GPUdevice)):
             compute_stream = cp.cuda.get_current_stream()
-            sim = Simulation(kgrid_sim, medium_sim, source_sim, sensor_sim, device="gpu", use_sg=False, use_kspace=True, smooth_p0=True, pml_size=pml_size, pml_alpha=pml_alpha, quiet=not show_log, dtype=np.float32)
+            sim = Simulation(kgrid_sim, medium_sim, source_sim, sensor_sim, device="gpu", use_sg=False, pml_size=pml_size, pml_alpha=pml_alpha, quiet=not show_log, **self._get_kwave_simulation_options())
             sim.setup()
             Nt = int(sim.Nt)
             _, Nz_padded = sim.grid_shape
@@ -1370,7 +1398,7 @@ class AcousticField(ABC):
                 gpu_mem_checkpoint("Before Simulation")
                 compute_stream = cp.cuda.get_current_stream() if isGPU else None
                 stream_context = compute_stream if isGPU else nullcontext()
-                sim = Simulation(kgrid_sim, medium_sim, source_sim, sensor_sim, device="gpu" if isGPU else "cpu", use_sg=False, use_kspace=True, smooth_p0=True, pml_size=pml_size, pml_alpha=pml_alpha, quiet=not show_log, dtype=np.float32)
+                sim = Simulation(kgrid_sim, medium_sim, source_sim, sensor_sim, device="gpu" if isGPU else "cpu", use_sg=False, pml_size=pml_size, pml_alpha=pml_alpha, quiet=not show_log, **self._get_kwave_simulation_options())
                 sim.setup()
                 gpu_mem_checkpoint("After Simulation.setup")
                 if "p" in sim.sensor_data:

@@ -205,6 +205,16 @@ class SMatrix(ABC):
         self.device = 'cpu'
         self._allocate_cpu()
 
+    def allocate_on_the_fly(self, **kwargs):
+        """
+        Build the matrix on the fly from the experiment's streamed acoustic fields
+        (requires a CUDA GPU). Implemented by every concrete child class
+        (DENSE, CSR, SELL) with the same keyword interface:
+        generation_type, show_log, backend, keep_on_gpu, checkpoint_dir,
+        checkpoint_every, vram_fraction, accumulate_max_bytes, host_staging_fraction.
+        """
+        raise NotImplementedError(f"[AOT-biomaps] allocate_on_the_fly is not implemented for {type(self).__name__}.")
+
     def save_SMatrix(self, filePath):
         """Save the matrix to disk (CPU memory)."""
         self._save_sparse_matrix(filePath)

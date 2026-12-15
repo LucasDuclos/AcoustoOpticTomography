@@ -676,6 +676,52 @@ def get_piezo_to_grid_mapping(Nx, dx, num_elements, element_width, pitch, probe_
 
     return mappings
 
+
+def apply_fractional_delays(burst_sig, dt, delays_sec):
+    """Apply sub-sample (fractional) delays to a 1-D burst, one output row per delay.
+
+    Each delay is applied as a phase ramp in the frequency domain,
+    ``exp(-2j*pi*f*tau)``, which is the exact band-limited (sinc) interpolation
+    of an integer-sample shift. Unlike rounding ``tau/dt`` to an integer, this
+    keeps steering/focus delays accurate at any simulation time step (any CFL):
+    at coarse CFL the delay step between adjacent elements is much smaller
+    than dt, and integer rounding collapses the whole delay law onto a few
+    samples (possibly a single one, cancelling the steering angle).
+
+    The burst is zero-padded by more than the maximum delay so the circular
+    shift does not wrap around into the signal.
+
+    Parameters
+    ----------
+    burst_sig : (N,) array_like
+        Emission waveform sampled at 1/dt (simulation sampling rate).
+    dt : float
+        Sampling period of ``burst_sig``, in seconds.
+    delays_sec : (M,) array_like
+        Non-negative delay per element, in seconds.
+
+    Returns
+    -------
+    (M, N + ceil(max_delay/dt) + 1) ndarray of float64
+        Delayed waveforms sampled at 1/dt, in the same order as ``delays_sec``.
+    """
+    burst_sig = np.asarray(burst_sig, dtype=np.float64).ravel()
+    delays_sec = np.asarray(delays_sec, dtype=np.float64).ravel()
+    if burst_sig.size == 0:
+        raise ValueError("burst_sig must not be empty.")
+    if delays_sec.size == 0:
+        return np.zeros((0, burst_sig.size + 1), dtype=np.float64)
+    if np.any(delays_sec < 0):
+        raise ValueError("delays_sec must be non-negative.")
+    dt = float(dt)
+    max_delay_samples = int(np.ceil(np.max(delays_sec) / dt))
+    n_pad = burst_sig.size + max_delay_samples + 1
+    spectrum = np.fft.rfft(burst_sig, n=n_pad)
+    freqs = np.fft.rfftfreq(n_pad, d=dt)
+    phase = np.exp((-2j * np.pi) * (delays_sec[:, None] * freqs[None, :]))
+    return np.fft.irfft(spectrum[None, :] * phase, n=n_pad, axis=1)
+
+
 @njit(parallel=True, fastmath=True)
 def compute_field_numba(field, t, active_indices, apod_window, weight_base,
                         x_start_probe_fine, x_pivot_px_fine, dx_fine, c0, angle_rad,
@@ -1118,7 +1164,11 @@ def resample_bandlimited(field, axis, M, xp=None, chunk_size=None, out=None):
             if ortho_axis is None:
                 chunk_size = 1
             else:
-                chunk_size = _get_dynamic_chunk_size(field.shape, ortho_axis, xp=xp, multiplier=16.0)
+                # Peak per-chunk footprint is ~6x the input block (input,
+                # complex spectrum, padded spectrum, real result); 8x leaves
+                # headroom for the cuFFT workspace while keeping the cuFFT
+                # batch large enough to saturate the GPU.
+                chunk_size = _get_dynamic_chunk_size(field.shape, ortho_axis, xp=xp, multiplier=8.0)
         else:
             chunk_size = n_ortho
             if ortho_axis is not None and isinstance(field, np.ndarray):
@@ -1130,7 +1180,21 @@ def resample_bandlimited(field, axis, M, xp=None, chunk_size=None, out=None):
     cut = min(N // 2 + 1, Mk)
     kc = min(N, M) / 2.0
 
-    fft_module = scipy_fft if not use_cupy else xp.fft
+    # On CPU, pocketfft runs multithreaded via workers=-1; on GPU, cuFFT
+    # executes the whole chunk as one batched plan.
+    if use_cupy:
+        def _rfft(a, axis):
+            return xp.fft.rfft(a, axis=axis)
+
+        def _irfft(a, n, axis):
+            return xp.fft.irfft(a, n=n, axis=axis)
+    else:
+        def _rfft(a, axis):
+            return scipy_fft.rfft(a, axis=axis, workers=-1)
+
+        def _irfft(a, n, axis):
+            return scipy_fft.irfft(a, n=n, axis=axis, workers=-1)
+
     kb = xp.arange(cut, dtype=xp.float32) # The window is small (one value per retained frequency) and reused for every tile.
     window_1d = xp.ones((cut,), dtype=xp.float32) if kc <= 0 else xp.where(kb <= 0.70 * kc, 1.0, xp.where(kb <= kc, 0.5 * (1.0 + xp.cos( xp.pi * (kb - 0.70 * kc) / (0.30 * kc))), 0.0)).astype(xp.float32, copy=False)
     window_shape = [1] * field.ndim
@@ -1174,8 +1238,14 @@ def resample_bandlimited(field, axis, M, xp=None, chunk_size=None, out=None):
             out.flush()
         return out
 
+    # Allocated once and reused across chunks: only the first `cut` bins are
+    # rewritten each iteration, the tail stays zero (irfft never modifies its
+    # input), so no per-chunk allocation of the padded spectrum.
+    padded_spectrum = None
+
     for start in range(0, n_ortho, chunk_size):
         stop = min(start + chunk_size, n_ortho)
+        n_block = stop - start
 
         if ortho_axis is None:
             slices = (slice(None),)
@@ -1190,19 +1260,38 @@ def resample_bandlimited(field, axis, M, xp=None, chunk_size=None, out=None):
         else:
             source_block = np.asarray(source_block)
 
-        spectrum = fft_module.rfft(source_block, axis=axis)
+        spectrum = _rfft(source_block, axis)
 
-        padded_shape = list(spectrum.shape)
-        padded_shape[axis] = Mk
-        padded_spectrum = xp.zeros(tuple(padded_shape), dtype=spectrum.dtype)
+        if padded_spectrum is None:
+            padded_shape = list(spectrum.shape)
+            if ortho_axis is not None:
+                padded_shape[ortho_axis] = chunk_size  # full chunk; the last, partial chunk uses a sub-slice
+            padded_shape[axis] = Mk
+            padded_spectrum = xp.zeros(tuple(padded_shape), dtype=spectrum.dtype)
 
         cut_slice = [slice(None)] * spectrum.ndim
         cut_slice[axis] = slice(0, cut)
         cut_slice = tuple(cut_slice)
-        padded_spectrum[cut_slice] = spectrum[cut_slice] * window
-        del spectrum
-        result_block = fft_module.irfft(padded_spectrum, n=M, axis=axis)
-        del padded_spectrum
+        # In-place windowing avoids one temporary per chunk.
+        cut_view = spectrum[cut_slice]
+        xp.multiply(cut_view, window, out=cut_view)
+
+        # Chunk-local destination inside the reusable buffer (the last chunk
+        # may be smaller than chunk_size).
+        dest_slice = list(cut_slice)
+        if ortho_axis is not None:
+            dest_slice[ortho_axis] = slice(0, n_block)
+        padded_spectrum[tuple(dest_slice)] = cut_view
+        del spectrum, cut_view
+
+        # Block view with the full Mk bins on `axis` (bins >= cut stay zero).
+        if ortho_axis is not None:
+            block_slice = [slice(None)] * padded_spectrum.ndim
+            block_slice[ortho_axis] = slice(0, n_block)
+            block = padded_spectrum[tuple(block_slice)]
+        else:
+            block = padded_spectrum
+        result_block = _irfft(block, M, axis)
 
         result_block *= scale
 
@@ -1215,7 +1304,7 @@ def resample_bandlimited(field, axis, M, xp=None, chunk_size=None, out=None):
 
         del result_block
 
-    del window, window_1d
+    del padded_spectrum, window, window_1d
     if hasattr(out, "flush"):
         out.flush()
     return out

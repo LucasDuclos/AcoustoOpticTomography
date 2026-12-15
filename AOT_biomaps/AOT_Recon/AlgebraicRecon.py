@@ -534,47 +534,68 @@ class AlgebraicRecon(Recon):
         
     def generate_SMatrix_on_the_fly(
         self,
-        tempFieldName: str = "Kwave",
         generation_type: str = "envelope_squared",
         show_field_logs: bool = False,
         backend: str = "python",
         keep_on_gpu: bool = False,
         isShowLogs: bool = True,
-        checkpoint_dir: Optional[str] = None, 
-        checkpoint_every: int = 50
+        checkpoint_dir: Optional[str] = None,
+        checkpoint_every: int = 50,
+        vram_fraction: float = 0.95,
+        accumulate_max_bytes: Optional[int] = None,
+        host_staging_fraction: float = 1.0 / 16.0,
     ):
         """
-        Generates the k-Wave acoustic fields and builds the SELL SMatrix on the fly,
-        without writing any .img/.hdr files and without saturating RAM or VRAM.
+        Generates the k-Wave acoustic fields and builds the SMatrix (DENSE, CSR or SELL)
+        on the fly, without writing any .img/.hdr files and without saturating RAM or VRAM.
         """
-        if self.smatrixType != SMatrixType.SELL:
-            raise ValueError("[AOT-biomaps] generate_SMatrix_on_the_fly currently only supports SMatrixType.SELL.")
-
         if isShowLogs:
-            print("[AOT-biomaps] Building SELL SMatrix ON-THE-FLY with relative threshold =", self.sparseThreshold, flush=True)
+            print(f"[AOT-biomaps] Building {self.smatrixType.name} SMatrix ON-THE-FLY"
+                  + (f" with relative threshold = {self.sparseThreshold}" if self.smatrixType != SMatrixType.DENSE else ""), flush=True)
 
-        self.SMatrix = SMatrix_SELL(
-            experiment=self.experiment,
-            device=self.device,
-            block_rows=self.blockRows,
-            relative_threshold=self.sparseThreshold,
-            slice_height=self.sliceHeight,
-            sigma=self.sigma_sell,
-            isComplexSMatrix=self.isComplexRecon,
-        )
+        if self.smatrixType == SMatrixType.DENSE:
+            self.SMatrix = SMatrix_DENSE(
+                experiment=self.experiment,
+                device=self.device,
+                isComplexSMatrix=self.isComplexRecon,
+            )
+        elif self.smatrixType == SMatrixType.CSR:
+            self.SMatrix = SMatrix_CSR(
+                experiment=self.experiment,
+                device=self.device,
+                block_rows=self.blockRows,
+                relative_threshold=self.sparseThreshold,
+                isComplexSMatrix=self.isComplexRecon,
+            )
+        elif self.smatrixType == SMatrixType.SELL:
+            self.SMatrix = SMatrix_SELL(
+                experiment=self.experiment,
+                device=self.device,
+                block_rows=self.blockRows,
+                relative_threshold=self.sparseThreshold,
+                slice_height=self.sliceHeight,
+                sigma=self.sigma_sell,
+                isComplexSMatrix=self.isComplexRecon,
+            )
+        else:
+            raise ValueError(f"[AOT-biomaps] Unsupported SMatrix type for on-the-fly generation: {self.smatrixType}")
+
         self.SMatrix.allocate_on_the_fly(
-            tempFieldName=tempFieldName,
             generation_type=generation_type,
             show_log=show_field_logs,
             backend=backend,
             keep_on_gpu=keep_on_gpu,
             checkpoint_dir=checkpoint_dir,
-            checkpoint_every=checkpoint_every
+            checkpoint_every=checkpoint_every,
+            vram_fraction=vram_fraction,
+            accumulate_max_bytes=accumulate_max_bytes,
+            host_staging_fraction=host_staging_fraction,
         )
         if isShowLogs:
-            print(f"[AOT-biomaps] SELL SMatrix size: {self.SMatrix.get_matrix_size()['total_gb']:.2f} GB", flush=True)
-            print(f"[AOT-biomaps] SELL sparse matrix density: {self.SMatrix.compute_density():.2f}%", flush=True)
-        
+            print(f"[AOT-biomaps] {self.smatrixType.name} SMatrix size: {self.SMatrix.get_matrix_size()['total_gb']:.2f} GB", flush=True)
+            if hasattr(self.SMatrix, "compute_density"):
+                print(f"[AOT-biomaps] {self.smatrixType.name} matrix density: {self.SMatrix.compute_density():.2f}%", flush=True)
+
     def load_SMatrix(self, SMatrixPath: str, isShowLogs=True):
         if self.smatrixType == SMatrixType.DENSE:
             self.SMatrix = self._fill_SMatrix_DENSE(isShowLogs=isShowLogs, isLoading=True, SMatrixPath=SMatrixPath)

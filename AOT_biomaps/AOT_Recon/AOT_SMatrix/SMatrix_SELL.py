@@ -643,7 +643,6 @@ class SMatrix_SELL(SMatrix):
                 return q[self._vt_active_rows]
             return q
 
-
     def backward_projection(self, e: Union[np.ndarray, 'cp.ndarray']) -> Union[np.ndarray, 'cp.ndarray']:
         """Backprojection: c = phi_s . A_sell^H . P . phi_t^T . e."""
         dtype = self._get_dtype()
@@ -1507,18 +1506,24 @@ class SMatrix_SELL(SMatrix):
 
     def allocate_on_the_fly(
         self,
-        tempFieldName: str = "Kwave",
         generation_type: str = "envelope_squared",
         show_log: bool = False,
         backend: str = "python",
         keep_on_gpu: bool = False,
         checkpoint_dir: Optional[str] = None,
         checkpoint_every: int = 50,
+        vram_fraction: float = 0.95,
+        accumulate_max_bytes: Optional[int] = None,
+        host_staging_fraction: float = 1.0 / 16.0,
     ):
         """
         Simulates the k-Wave fields on the fly, extracts the non-zero coefficients on GPU,
         saves a lightweight checkpoint every `checkpoint_every` fields,
         then assembles and normalizes the SELL-C-sigma matrix.
+
+        Fields are produced by `experiment.stream_acoustic_fields`; the streaming
+        memory parameters (`vram_fraction`, `accumulate_max_bytes`,
+        `host_staging_fraction`) are forwarded to it unchanged.
         """
         if self.isComplexSMatrix:
             raise NotImplementedError("[AOT-biomaps] On-the-fly SMatrix is currently only supported for REAL matrices.")
@@ -1605,11 +1610,13 @@ class SMatrix_SELL(SMatrix):
             stream_gen = self.experiment.stream_acoustic_fields(
                 isGPU=True,
                 GPUdevice=self.gpu_index,
-                tempFieldName=tempFieldName,
                 generation_type=generation_type,
                 show_log=show_log,
                 backend=backend,
                 start_index=start_index,
+                vram_fraction=vram_fraction,
+                accumulate_max_bytes=accumulate_max_bytes,
+                host_staging_fraction=host_staging_fraction,
             )
 
             batch_start = start_index
@@ -2198,4 +2205,3 @@ class SMatrix_SELL(SMatrix):
 
         img_np = cp.asnumpy(img) if on_gpu else np.asarray(img)
         return img_np.reshape(self.Z, self.X)   # col index = z*X + x -> reshape (Z, X)
-

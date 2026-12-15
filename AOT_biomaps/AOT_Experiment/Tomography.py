@@ -118,7 +118,7 @@ class Tomography(Experiment):
         print("[AOT-biomaps] Tomography experiment is correctly initialized.")
 
     def generate_acoustic_fields(
-        self, isGPU=None, GPUdevice=None, fieldDataPath=None, tempFieldName="Kwave",
+        self, isGPU=None, GPUdevice=None, fieldDataPath=None,
         nameBlock=None, generation_type="envelope_squared", show_log=True,
         max_workers=None, backend=None, materialize=False, vram_fraction=0.95,
         accumulate_max_bytes=None, host_staging_fraction=1.0 / 16.0,
@@ -956,7 +956,7 @@ class Tomography(Experiment):
 
     # PRIVATE METHODS
     def _generate_acousticFields_STRUCT(
-        self, fieldDataPath=None, isGPU=None, GPUdevice=None, tempFieldName="Kwave",
+        self, fieldDataPath=None, isGPU=None, GPUdevice=None,
         nameBlock=None, generation_type="envelope_squared", show_log=False,
         max_workers=None, backend=None, materialize=False, vram_fraction=0.95,
         accumulate_max_bytes=None, host_staging_fraction=1.0 / 16.0,
@@ -1128,11 +1128,9 @@ class Tomography(Experiment):
     
         def generate_one(task, device):
             index, field_object, path_field = task
-            safe_temp_name = f"{tempFieldName}_{field_object.get_name_field()}"
             field_object.generate_field(
                 isGPU=isGPU,
                 GPUdevice=device,
-                tempFieldName=safe_temp_name,
                 generation_type=generation_type,
                 show_log=show_log,
                 backend=backend,
@@ -1205,7 +1203,7 @@ class Tomography(Experiment):
         return fields
 
     def stream_acoustic_fields(
-        self, isGPU=True, GPUdevice=0, tempFieldName="Kwave",
+        self, isGPU=True, GPUdevice=0,
         generation_type="envelope_squared", show_log=False, backend="python",
         start_index=0, vram_fraction=0.95, accumulate_max_bytes=None,
         host_staging_fraction=1.0 / 16.0,
@@ -1259,7 +1257,6 @@ class Tomography(Experiment):
                 field_object.generate_field(
                     isGPU=isGPU,
                     GPUdevice=device,
-                    tempFieldName=f"{tempFieldName}_{field_object.get_name_field()}",
                     generation_type=generation_type,
                     show_log=show_log,
                     backend=backend,
