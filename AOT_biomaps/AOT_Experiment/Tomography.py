@@ -1372,10 +1372,22 @@ class Tomography(Experiment):
                         field_object.delayedSignal = None
                         field_object.burst = None
                         del field_object
+                    if device is not None:
+                        # Release this device's pool between fields so a concurrent
+                        # consumer on another thread/GPU keeps VRAM headroom.
+                        with cp.cuda.Device(int(device)):
+                            cp.get_default_memory_pool().free_all_blocks()
                     with cond:
                         results[index] = array
                         cond.notify_all()
             except Exception as exc:
+                if device is not None:
+                    try:
+                        with cp.cuda.Device(int(device)):
+                            cp.get_default_memory_pool().free_all_blocks()
+                            cp.get_default_pinned_memory_pool().free_all_blocks()
+                    except Exception:
+                        pass
                 with cond:
                     errors.append(exc)
                     stop.set()

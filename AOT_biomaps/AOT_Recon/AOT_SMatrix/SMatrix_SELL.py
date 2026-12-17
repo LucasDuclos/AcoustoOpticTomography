@@ -1624,6 +1624,38 @@ class SMatrix_SELL(SMatrix):
                 else:
                     gen_devices = [int(gpu_devices)]
                 gen_devices = list(dict.fromkeys(gen_devices)) or [self.gpu_index]
+
+            # In multi-GPU mode the thresholding consumer runs on the matrix GPU
+            # (self.gpu_index) WHILE a generation worker may be simulating on that
+            # same GPU. The streaming ring is sized from the free VRAM measured at
+            # simulation start, so the consumer's per-field upload (dense block +
+            # kernel workspaces) can eat the remaining headroom and make the
+            # worker's ring resampling die with OutOfMemoryError. Cap the ring so
+            # that a fixed reserve stays free for the consumer on the matrix GPU.
+            gen_accumulate_max_bytes = accumulate_max_bytes
+            if len(gen_devices) > 1 and CUPY_AVAILABLE:
+                try:
+                    from AOT_biomaps.AOT_Acoustic.AcousticTools import get_gpu_memory_info
+                    with cp.cuda.Device(self.gpu_index):
+                        info = get_gpu_memory_info(cp)
+                    total_bytes = info["total_bytes"]
+                    exp = self.experiment
+                    Nt_sim = int(exp.medium.kgrid.Nt)
+                    dt_sim = float(exp.medium.kgrid.dt)
+                    ft = exp.params.general.get('ft')
+                    dt_save = (1.0 / float(ft)) if ft else dt_sim
+                    Nt_save = max(2, int(Nt_sim * dt_sim / dt_save))
+                    field_bytes = Nt_save * int(exp.params.general['Nz']) * int(exp.params.general['Nx']) * 4
+                    reserve = int(2.5 * field_bytes) + (1 << 30)  # field upload + workspaces + margin
+                    safe_cap = max(1 << 30, int(vram_fraction * total_bytes) - reserve)
+                    gen_accumulate_max_bytes = safe_cap if accumulate_max_bytes is None else min(int(accumulate_max_bytes), safe_cap)
+                    print(f"[AOT-biomaps] Multi-GPU generation on {gen_devices}: output ring capped at "
+                          f"{safe_cap / 2**30:.2f} GiB (reserve {reserve / 2**30:.2f} GiB on gpu:{self.gpu_index} "
+                          f"for the thresholding consumer)", flush=True)
+                except Exception as exc:
+                    print(f"[AOT-biomaps] Could not compute the VRAM reserve ({exc}); "
+                          f"using accumulate_max_bytes as requested", flush=True)
+
             stream_gen = self.experiment.stream_acoustic_fields_multi_gpu(
                 isGPU=True,
                 GPUdevices=gen_devices,
@@ -1632,7 +1664,7 @@ class SMatrix_SELL(SMatrix):
                 backend=backend,
                 start_index=start_index,
                 vram_fraction=vram_fraction,
-                accumulate_max_bytes=accumulate_max_bytes,
+                accumulate_max_bytes=gen_accumulate_max_bytes,
                 host_staging_fraction=host_staging_fraction,
             )
 
@@ -1706,6 +1738,10 @@ class SMatrix_SELL(SMatrix):
                         field_cols_list[n_idx] = np.empty(0, dtype=np.uint32)
 
                     del dense_gpu, row_nnz_f_gpu, local_row_ptr_gpu
+                    # Return the per-field device allocations to the driver right
+                    # away: in multi-GPU mode a generation worker may be using
+                    # this same GPU concurrently and needs the headroom.
+                    cp.get_default_memory_pool().free_all_blocks()
 
                     # Save a checkpoint batch every `checkpoint_every` fields
                     if ckpt_folder and ((n_idx + 1 - batch_start) >= checkpoint_every or (n_idx + 1) == N_patterns):
