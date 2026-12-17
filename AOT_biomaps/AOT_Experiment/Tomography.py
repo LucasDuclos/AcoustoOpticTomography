@@ -1274,6 +1274,144 @@ class Tomography(Experiment):
                 if index and index % 50 == 0:
                     gc.collect()
 
+    def stream_acoustic_fields_multi_gpu(
+        self, isGPU=True, GPUdevices=(0,),
+        generation_type="envelope_squared", show_log=False, backend="python",
+        start_index=0, vram_fraction=0.95, accumulate_max_bytes=None,
+        host_staging_fraction=1.0 / 16.0,
+    ):
+        """Yield ``(index, field)`` in pattern order while generating in parallel on several GPUs.
+
+        One long-lived worker thread per device processes its round-robin share
+        of the patterns sequentially (never two simulations on the same GPU at
+        once). Results are yielded in increasing index order, so consumers and
+        checkpointing logic that assume ordered fields keep working unchanged.
+        With a single device this is exactly :meth:`stream_acoustic_fields`.
+
+        Parameters
+        ----------
+        isGPU : bool
+            Use GPU execution.
+        GPUdevices : int or sequence of int
+            One device or the set of devices to use (one worker per device).
+        start_index : int
+            First pattern index to generate (for checkpoint resume).
+        Remaining parameters are forwarded to ``generate_field``.
+        """
+        if self.patterns is None:
+            raise ValueError("patterns is not initialized. Load the active list first.")
+        start_index = int(start_index)
+        if start_index < 0 or start_index > len(self.patterns):
+            raise ValueError("start_index is outside the pattern list.")
+        if isinstance(GPUdevices, (list, tuple, np.ndarray)):
+            devices = [int(value) for value in GPUdevices]
+        else:
+            devices = [int(GPUdevices)]
+        if not devices:
+            raise ValueError("GPUdevices cannot be an empty sequence.")
+        if not isGPU or not CUPY_AVAILABLE:
+            devices = [None]
+
+        if len(devices) == 1:
+            yield from self.stream_acoustic_fields(
+                isGPU=isGPU, GPUdevice=devices[0],
+                generation_type=generation_type, show_log=show_log, backend=backend,
+                start_index=start_index, vram_fraction=vram_fraction,
+                accumulate_max_bytes=accumulate_max_bytes,
+                host_staging_fraction=host_staging_fraction,
+            )
+            return
+
+        # Round-robin assignment of patterns to devices.
+        tasks = {device: [] for device in devices}
+        for index in range(start_index, len(self.patterns)):
+            tasks[devices[(index - start_index) % len(devices)]].append(index)
+
+        results = {}
+        errors = []
+        stop = threading.Event()
+        cond = threading.Condition()
+
+        def _build_field_object(index):
+            pattern = self.patterns[index]
+            if "fileName" in pattern:
+                return StructuredWave(
+                    fileName=pattern["fileName"], params=self.params, medium=self.medium
+                )
+            return StructuredWave(
+                angle_deg=pattern["angle"],
+                space_0=pattern["space_0"],
+                space_1=pattern["space_1"],
+                move_head_0_2tail=pattern["move_head_0_2tail"],
+                move_tail_1_2head=pattern["move_tail_1_2head"],
+                params=self.params,
+                medium=self.medium,
+            )
+
+        def _worker(device, indices):
+            try:
+                for index in indices:
+                    if stop.is_set():
+                        return
+                    field_object = _build_field_object(index)
+                    try:
+                        field_object.generate_field(
+                            isGPU=True,
+                            GPUdevice=device,
+                            generation_type=generation_type,
+                            show_log=show_log,
+                            backend=backend,
+                            keep_on_gpu=False,
+                            vram_fraction=vram_fraction,
+                            accumulate_max_bytes=accumulate_max_bytes,
+                            host_staging_fraction=host_staging_fraction,
+                        )
+                        array = field_object.field
+                    finally:
+                        field_object.field = None
+                        field_object.delayedSignal = None
+                        field_object.burst = None
+                        del field_object
+                    with cond:
+                        results[index] = array
+                        cond.notify_all()
+            except Exception as exc:
+                with cond:
+                    errors.append(exc)
+                    stop.set()
+                    cond.notify_all()
+
+        progress = tqdm(
+            range(start_index, len(self.patterns)),
+            initial=start_index,
+            total=len(self.patterns),
+            desc=f"[AOT-biomaps] Streaming fields ({backend}, devices={devices})",
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as executor:
+            futures = [
+                executor.submit(_worker, device, indices)
+                for device, indices in tasks.items() if indices
+            ]
+            next_index = start_index
+            try:
+                while next_index < len(self.patterns):
+                    with cond:
+                        while next_index not in results and not errors:
+                            cond.wait()
+                        if next_index not in results:
+                            raise errors[0]
+                        array = results.pop(next_index)
+                    yield next_index, array
+                    next_index += 1
+                    progress.update(1)
+            finally:
+                stop.set()
+                with cond:
+                    cond.notify_all()
+                for future in futures:
+                    future.result()
+                progress.close()
+
     def load_experimentalAO(self, pathAO, withTumor=True, h5name='AOsignal'):
         """
         Load experimental AO signals from specified file paths.

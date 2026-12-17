@@ -1515,15 +1515,25 @@ class SMatrix_SELL(SMatrix):
         vram_fraction: float = 0.95,
         accumulate_max_bytes: Optional[int] = None,
         host_staging_fraction: float = 1.0 / 16.0,
+        gpu_devices=None,
     ):
         """
         Simulates the k-Wave fields on the fly, extracts the non-zero coefficients on GPU,
         saves a lightweight checkpoint every `checkpoint_every` fields,
         then assembles and normalizes the SELL-C-sigma matrix.
 
-        Fields are produced by `experiment.stream_acoustic_fields`; the streaming
+        Fields are produced by `experiment.stream_acoustic_fields_multi_gpu`; the streaming
         memory parameters (`vram_fraction`, `accumulate_max_bytes`,
         `host_staging_fraction`) are forwarded to it unchanged.
+
+        Parameters
+        ----------
+        gpu_devices : int, sequence of int, or None
+            GPU(s) used to GENERATE the fields. None or a single index keeps the
+            historical single-GPU behaviour (generation on `self.gpu_index`).
+            A sequence of indices spreads the simulations over those GPUs, one
+            worker per device (fields are still thresholded on `self.gpu_index`,
+            which is where the SELL matrix lives).
         """
         if self.isComplexSMatrix:
             raise NotImplementedError("[AOT-biomaps] On-the-fly SMatrix is currently only supported for REAL matrices.")
@@ -1607,9 +1617,16 @@ class SMatrix_SELL(SMatrix):
 
         # --- 2. On-the-fly simulation and thresholding of the remaining fields ---
         if start_index < N_patterns:
-            stream_gen = self.experiment.stream_acoustic_fields(
+            gen_devices = [self.gpu_index]
+            if gpu_devices is not None:
+                if isinstance(gpu_devices, (list, tuple, np.ndarray)):
+                    gen_devices = [int(device) for device in gpu_devices]
+                else:
+                    gen_devices = [int(gpu_devices)]
+                gen_devices = list(dict.fromkeys(gen_devices)) or [self.gpu_index]
+            stream_gen = self.experiment.stream_acoustic_fields_multi_gpu(
                 isGPU=True,
-                GPUdevice=self.gpu_index,
+                GPUdevices=gen_devices,
                 generation_type=generation_type,
                 show_log=show_log,
                 backend=backend,
