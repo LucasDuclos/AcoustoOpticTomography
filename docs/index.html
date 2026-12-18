@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AOT_biomaps — Acousto-Optic Tomography</title>
+<meta name="description" content="AOT_biomaps: Python library for acousto-optic tomography — acoustic simulation, optical modeling and iterative reconstruction (MLEM, PDHG, FISTA, LBFGS...).">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23E60019'/%3E%3Ctext x='16' y='23' font-family='Arial' font-size='19' font-weight='bold' fill='white' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
+<style>
+  :root {
+    --cea-red: #E60019;
+    --cea-red-dark: #B00014;
+    --cea-red-soft: rgba(230, 0, 25, 0.14);
+    --cea-red-glow: rgba(230, 0, 25, 0.45);
+    --bg: #0A0C10;
+    --bg-soft: #10131A;
+    --card: #141824;
+    --border: #242B3A;
+    --text: #F2F4F8;
+    --muted: #98A2B3;
+    --mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    line-height: 1.6;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+    background-size: 44px 44px;
+  }
+
+  a { color: inherit; text-decoration: none; }
+
+  .wrap { max-width: 1160px; margin: 0 auto; padding: 0 28px; }
+
+  /* ---------- Top navigation ---------- */
+  .topnav {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 20px 0; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 18px; letter-spacing: -0.2px; }
+  .brand-mark {
+    width: 30px; height: 30px; border-radius: 7px; background: var(--cea-red);
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-weight: 800; font-size: 17px;
+    box-shadow: 0 0 18px var(--cea-red-glow);
+  }
+  .brand span.accent { color: var(--cea-red); }
+  .topnav nav { display: flex; gap: 26px; font-size: 14.5px; color: var(--muted); }
+  .topnav nav a { transition: color 0.2s; }
+  .topnav nav a:hover { color: var(--text); }
+
+  /* ---------- Hero ---------- */
+  .hero { text-align: center; padding: 72px 0 40px; }
+  .atom { margin: 0 auto 26px; display: block; }
+  .orbit { transform-origin: 50px 50px; }
+  .o1 { animation: spin 7s linear infinite; }
+  .o2 { animation: spin 11s linear infinite reverse; }
+  .o3 { animation: spin 15s linear infinite; }
+  .orbit-line { fill: none; stroke: var(--cea-red); stroke-width: 1; opacity: 0.45; }
+  .electron { fill: #FFFFFF; }
+  .nucleus {
+    fill: var(--cea-red);
+    transform-box: fill-box; transform-origin: center;
+    animation: nucleusPulse 2.4s ease-in-out infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes nucleusPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.35); } }
+
+  .hero h1 {
+    font-size: clamp(40px, 7vw, 68px); font-weight: 800; letter-spacing: -2px; line-height: 1.1;
+    animation: fadeUp 0.7s ease both;
+  }
+  .hero h1 .accent { color: var(--cea-red); text-shadow: 0 0 34px var(--cea-red-glow); }
+  .hero .subtitle {
+    margin: 18px auto 0; max-width: 640px; font-size: clamp(16px, 2.4vw, 20px); color: var(--muted);
+    animation: fadeUp 0.7s ease 0.15s both;
+  }
+  .badges {
+    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 26px;
+    animation: fadeUp 0.7s ease 0.3s both;
+  }
+  .badge {
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 999px; padding: 5px 14px;
+    background: var(--bg-soft);
+  }
+  .badge.red { color: var(--cea-red); border-color: rgba(230, 0, 25, 0.4); background: var(--cea-red-soft); }
+  .cta { display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; margin-top: 34px; animation: fadeUp 0.7s ease 0.45s both; }
+  .btn {
+    display: inline-block; padding: 13px 28px; border-radius: 9px; font-size: 15px; font-weight: 600;
+    transition: transform 0.2s, box-shadow 0.2s, background 0.2s, border-color 0.2s;
+  }
+  .btn-primary { background: var(--cea-red); color: #fff; box-shadow: 0 6px 24px var(--cea-red-glow); }
+  .btn-primary:hover { background: var(--cea-red-dark); transform: translateY(-2px); box-shadow: 0 10px 30px var(--cea-red-glow); }
+  .btn-outline { border: 1px solid var(--border); color: var(--text); background: var(--bg-soft); }
+  .btn-outline:hover { border-color: var(--cea-red); transform: translateY(-2px); }
+  .btn-ghost { color: var(--muted); padding: 13px 10px; }
+  .btn-ghost:hover { color: var(--text); }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(22px); } to { opacity: 1; transform: none; } }
+
+  /* ---------- Hero scene (acousto-optic setup) ---------- */
+  .scene { margin: 26px auto 0; max-width: 1080px; animation: fadeUp 0.9s ease 0.55s both; }
+  .scene svg { width: 100%; height: auto; display: block; }
+  .wave-layer { animation: waveMove var(--dur, 3.4s) linear infinite; }
+  @keyframes waveMove { from { transform: translateX(0); } to { transform: translateX(120px); } }
+  .beam { animation: beamPulse 4s ease-in-out infinite; }
+  @keyframes beamPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+  .zone {
+    transform-box: fill-box; transform-origin: center;
+    animation: zonePulse 2.6s ease-in-out infinite;
+  }
+  @keyframes zonePulse { 0%, 100% { transform: scale(1); opacity: 0.75; } 50% { transform: scale(1.22); opacity: 1; } }
+  .core {
+    transform-box: fill-box; transform-origin: center;
+    animation: zonePulse 2.6s ease-in-out infinite reverse;
+  }
+  .photon { animation: photonRise 3s linear infinite; }
+  .photon.p2 { animation-delay: 1s; }
+  .photon.p3 { animation-delay: 2s; }
+  @keyframes photonRise {
+    0% { transform: translateY(0); opacity: 0; }
+    12% { opacity: 1; }
+    80% { opacity: 1; }
+    100% { transform: translateY(-172px); opacity: 0; }
+  }
+  .probe-glow { animation: beamPulse 3.2s ease-in-out infinite; }
+  .scene-label { font-size: 11px; letter-spacing: 2.5px; fill: var(--muted); font-family: var(--mono); }
+
+  /* ---------- Sections ---------- */
+  section { padding: 66px 0 10px; }
+  h2 {
+    font-size: 27px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 8px;
+    display: flex; align-items: center; gap: 14px;
+  }
+  h2::before { content: ""; width: 26px; height: 3px; background: var(--cea-red); border-radius: 2px; box-shadow: 0 0 12px var(--cea-red-glow); }
+  .section-sub { color: var(--muted); font-size: 15px; margin-bottom: 34px; }
+
+  /* ---------- Feature cards ---------- */
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .card {
+    position: relative; background: var(--card); border: 1px solid var(--border);
+    border-radius: 13px; padding: 26px 24px; overflow: hidden;
+    transition: transform 0.25s, border-color 0.25s, box-shadow 0.25s;
+  }
+  .card::before {
+    content: ""; position: absolute; top: 0; left: 0; height: 2px; width: 0;
+    background: var(--cea-red); transition: width 0.35s ease;
+  }
+  .card:hover { transform: translateY(-5px); border-color: rgba(230, 0, 25, 0.45); box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45); }
+  .card:hover::before { width: 100%; }
+  .card .num { font-family: var(--mono); font-size: 12px; color: var(--cea-red); letter-spacing: 1px; }
+  .card h3 { font-size: 17.5px; margin: 10px 0 8px; font-weight: 650; }
+  .card p { font-size: 14px; color: var(--muted); }
+
+  /* ---------- Pipeline ---------- */
+  .pipeline { display: flex; align-items: stretch; gap: 0; margin-top: 10px; }
+  .node {
+    flex: 0 0 auto; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 11px;
+    padding: 16px 20px; text-align: center; min-width: 150px;
+    transition: border-color 0.25s, transform 0.25s;
+  }
+  .node:hover { border-color: var(--cea-red); transform: translateY(-3px); }
+  .node .t { font-weight: 650; font-size: 14.5px; }
+  .node .s { font-size: 12px; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
+  .node .math { font-family: Georgia, "Times New Roman", serif; font-style: italic; font-size: 15px; }
+  .connector {
+    flex: 1 1 auto; align-self: center; height: 2px; margin: 0 10px; min-width: 34px;
+    background-image: repeating-linear-gradient(90deg, var(--cea-red) 0 7px, transparent 7px 15px);
+    background-size: 15px 2px; opacity: 0.55;
+    animation: dashMove 0.9s linear infinite;
+  }
+  @keyframes dashMove { to { background-position: 15px 0; } }
+
+  /* ---------- Documentation links ---------- */
+  .docs-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 34px; }
+  .docs-cols h3 {
+    font-size: 13px; text-transform: uppercase; letter-spacing: 2px; color: var(--muted);
+    margin-bottom: 14px; font-weight: 600;
+  }
+  .doc-link {
+    display: flex; align-items: baseline; gap: 14px; padding: 13px 16px; margin-bottom: 9px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    transition: border-color 0.2s, transform 0.2s, background 0.2s;
+  }
+  .doc-link:hover { border-color: rgba(230, 0, 25, 0.5); transform: translateX(5px); background: #171C2A; }
+  .doc-link .n { font-family: var(--mono); font-size: 12px; color: var(--cea-red); flex: 0 0 auto; }
+  .doc-link .body { flex: 1; }
+  .doc-link .t { font-weight: 600; font-size: 15px; }
+  .doc-link .d { font-size: 12.5px; color: var(--muted); }
+  .doc-link .arrow { color: var(--cea-red); font-size: 15px; opacity: 0; transition: opacity 0.2s; }
+  .doc-link:hover .arrow { opacity: 1; }
+
+  /* ---------- Footer ---------- */
+  footer {
+    margin-top: 80px; border-top: 1px solid var(--border); padding: 30px 0 40px;
+    color: var(--muted); font-size: 13.5px;
+  }
+  .foot-grid { display: flex; flex-wrap: wrap; gap: 14px; justify-content: space-between; align-items: center; }
+  .foot-grid .red-dot { color: var(--cea-red); font-family: var(--mono); }
+
+  /* ---------- Scroll reveal (JS-enhanced) ---------- */
+  .reveal { opacity: 0; transform: translateY(22px); transition: opacity 0.6s ease var(--d, 0s), transform 0.6s ease var(--d, 0s); }
+  .reveal.in { opacity: 1; transform: none; }
+
+  /* ---------- Responsive ---------- */
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+    .docs-cols { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 760px) {
+    .pipeline { flex-direction: column; align-items: center; }
+    .connector {
+      width: 2px; height: 26px; min-width: 0; margin: 8px 0; flex: 0 0 auto;
+      background-image: repeating-linear-gradient(180deg, var(--cea-red) 0 7px, transparent 7px 15px);
+      background-size: 2px 15px;
+      animation-name: dashMoveY;
+    }
+    @keyframes dashMoveY { to { background-position: 0 15px; } }
+    .topnav nav { gap: 16px; font-size: 13px; }
+  }
+  @media (max-width: 560px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  /* ---------- Reduced motion ---------- */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+    .reveal { opacity: 1; transform: none; }
+    html { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+  <!-- Top navigation -->
+  <div class="topnav">
+    <a class="brand" href="https://github.com/LucasDuclos/AcoustoOpticTomography">
+      <span class="brand-mark">A</span>
+      <span>AOT<span class="accent">_biomaps</span></span>
+    </a>
+    <nav>
+      <a href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/README.md">Documentation</a>
+      <a href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/03-quickstart.md">Quick Start</a>
+      <a href="https://github.com/LucasDuclos/AcoustoOpticTomography">GitHub</a>
+    </nav>
+  </div>
+
+  <!-- Hero -->
+  <header class="hero">
+    <svg class="atom" viewBox="0 0 100 100" width="92" height="92" aria-hidden="true">
+      <g class="orbit o1">
+        <ellipse class="orbit-line" cx="50" cy="50" rx="44" ry="16"/>
+        <circle class="electron" cx="94" cy="50" r="3.4"/>
+      </g>
+      <g transform="rotate(60 50 50)">
+        <g class="orbit o2">
+          <ellipse class="orbit-line" cx="50" cy="50" rx="44" ry="16"/>
+          <circle class="electron" cx="94" cy="50" r="3.4"/>
+        </g>
+      </g>
+      <g transform="rotate(120 50 50)">
+        <g class="orbit o3">
+          <ellipse class="orbit-line" cx="50" cy="50" rx="44" ry="16"/>
+          <circle class="electron" cx="94" cy="50" r="3.4"/>
+        </g>
+      </g>
+      <circle class="nucleus" cx="50" cy="50" r="5"/>
+    </svg>
+
+    <h1>AOT<span class="accent">_biomaps</span></h1>
+    <p class="subtitle">Acousto-optic tomography: acoustic simulation, optical modeling and iterative image reconstruction for biomedical imaging.</p>
+
+    <div class="badges">
+      <span class="badge red">v2.9.1120</span>
+      <span class="badge">Python 3.8 – 3.12</span>
+      <span class="badge">MIT License</span>
+      <span class="badge">CPU + GPU (CuPy)</span>
+    </div>
+
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/README.md">Read the documentation</a>
+      <a class="btn btn-outline" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/03-quickstart.md">Quick start</a>
+      <a class="btn btn-ghost" href="https://github.com/LucasDuclos/AcoustoOpticTomography">View on GitHub &rarr;</a>
+    </div>
+
+    <!-- Animated acousto-optic scene: probe emitting plane waves, laser beam,
+         interaction zone tagging photons, detector -->
+    <div class="scene">
+      <svg viewBox="0 0 1200 500" role="img" aria-label="Acousto-optic setup: an ultrasound probe emits plane waves through a medium; a laser beam crosses the waves and tagged photons rise to a detector.">
+        <defs>
+          <path id="wave" d="M -240 0 Q -210 -64 -180 0 T -120 0 T -60 0 T 0 0 T 60 0 T 120 0 T 180 0 T 240 0 T 300 0 T 360 0 T 420 0 T 480 0 T 540 0 T 600 0 T 660 0 T 720 0 T 780 0 T 840 0 T 900 0 T 960 0 T 1020 0 T 1080 0 T 1140 0 T 1200 0 T 1260 0 T 1320 0 T 1380 0 T 1440 0" fill="none" stroke="#E60019" stroke-width="1.6"/>
+          <radialGradient id="zoneGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#E60019" stop-opacity="0.85"/>
+            <stop offset="55%" stop-color="#E60019" stop-opacity="0.28"/>
+            <stop offset="100%" stop-color="#E60019" stop-opacity="0"/>
+          </radialGradient>
+          <clipPath id="sceneClip"><rect x="72" y="0" width="1128" height="500"/></clipPath>
+        </defs>
+
+        <!-- Propagating plane waves (clipped to the right of the probe) -->
+        <g clip-path="url(#sceneClip)">
+          <g class="wave-layer" style="--dur: 4.4s; opacity: 0.10;">
+            <use href="#wave" transform="translate(0, 128)"/>
+          </g>
+          <g class="wave-layer" style="--dur: 3.4s; opacity: 0.22;">
+            <use href="#wave" transform="translate(0, 212)"/>
+          </g>
+          <g class="wave-layer" style="--dur: 3.0s; opacity: 0.32;">
+            <use href="#wave" transform="translate(0, 296)"/>
+          </g>
+          <g class="wave-layer" style="--dur: 3.8s; opacity: 0.22;">
+            <use href="#wave" transform="translate(0, 380)"/>
+          </g>
+          <g class="wave-layer" style="--dur: 4.8s; opacity: 0.10;">
+            <use href="#wave" transform="translate(0, 452)"/>
+          </g>
+        </g>
+
+        <!-- Probe array -->
+        <g class="probe-glow">
+          <rect x="46" y="128" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="152" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="176" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="200" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="224" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="248" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="272" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="296" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="320" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="344" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+          <rect x="46" y="368" width="16" height="18" rx="2.5" fill="#1C2230" stroke="#E60019" stroke-opacity="0.6"/>
+        </g>
+        <text class="scene-label" x="30" y="412">PROBE</text>
+
+        <!-- Laser beam -->
+        <line x1="820" y1="72" x2="820" y2="434" stroke="#E60019" stroke-width="9" opacity="0.12"/>
+        <line class="beam" x1="820" y1="72" x2="820" y2="434" stroke="#FFFFFF" stroke-width="2" opacity="0.9"/>
+        <text class="scene-label" x="836" y="100">LASER BEAM</text>
+
+        <!-- Interaction zone: acousto-optic tagging -->
+        <circle class="zone" cx="820" cy="296" r="34" fill="url(#zoneGlow)"/>
+        <circle class="core" cx="820" cy="296" r="5.5" fill="#FFFFFF"/>
+
+        <!-- Tagged photons rising to the detector -->
+        <circle class="photon" cx="820" cy="296" r="3.2" fill="#FF8FA0"/>
+        <circle class="photon p2" cx="820" cy="296" r="3.2" fill="#FF8FA0"/>
+        <circle class="photon p3" cx="820" cy="296" r="3.2" fill="#FF8FA0"/>
+        <text class="scene-label" x="836" y="200">TAGGED PHOTONS</text>
+
+        <!-- Detector -->
+        <rect x="782" y="46" width="76" height="22" rx="5" fill="#1C2230" stroke="#E60019" stroke-width="1.6"/>
+        <text class="scene-label" x="792" y="34">DETECTOR</text>
+
+        <!-- Medium baseline -->
+        <line x1="72" y1="478" x2="1200" y2="478" stroke="#242B3A" stroke-width="1"/>
+        <text class="scene-label" x="980" y="466">ACOUSTIC MEDIUM</text>
+      </svg>
+    </div>
+  </header>
+
+  <!-- Capabilities -->
+  <section>
+    <h2 data-reveal>Capabilities</h2>
+    <p class="section-sub" data-reveal>Full simulation-to-reconstruction chain, dual CPU/GPU backend.</p>
+    <div class="grid">
+      <div class="card" data-reveal style="--d: 0s">
+        <div class="num">01</div>
+        <h3>Acoustic simulation</h3>
+        <p>k-Wave pseudospectral propagation with power-law attenuation. Plane, focused and structured waves; GPU streaming with I/Q demodulation.</p>
+      </div>
+      <div class="card" data-reveal style="--d: 0.08s">
+        <div class="num">02</div>
+        <h3>Optical modeling</h3>
+        <p>Gaussian laser beams, absorber phantoms and ROI masks for contrast metrics. The absorption map is the image to reconstruct.</p>
+      </div>
+      <div class="card" data-reveal style="--d: 0.16s">
+        <div class="num">03</div>
+        <h3>Nine reconstruction algorithms</h3>
+        <p>MLEM, MAPEM, DEPIERRO, PPGMLEM, PGD, PGC, FISTA, PDHG and LBFGS, with documented update equations and automatic step sizes.</p>
+      </div>
+      <div class="card" data-reveal style="--d: 0.24s">
+        <div class="num">04</div>
+        <h3>Sparse system matrices</h3>
+        <p>DENSE, CSR and SELL-C-&sigma; storage with relative row thresholding, virtual truncation and on-the-fly generation.</p>
+      </div>
+      <div class="card" data-reveal style="--d: 0.32s">
+        <div class="num">05</div>
+        <h3>Dual CPU / GPU backend</h3>
+        <p>Every numerical routine exists in NumPy and CuPy with automatic fallback. Multi-GPU acoustic field streaming, one simulation per device.</p>
+      </div>
+      <div class="card" data-reveal style="--d: 0.40s">
+        <div class="num">06</div>
+        <h3>Analytic reconstruction</h3>
+        <p>Inverse Fourier and filtered backprojection (iRADON) on quadrature-demodulated data, as an alternative to iterative solvers.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Pipeline -->
+  <section>
+    <h2 data-reveal>Processing pipeline</h2>
+    <p class="section-sub" data-reveal>From parameter file to quantified image quality.</p>
+    <div class="pipeline" data-reveal>
+      <div class="node"><div class="t">Medium</div><div class="s">c, &rho;, &alpha;</div></div>
+      <div class="connector"></div>
+      <div class="node"><div class="t">Acoustic fields</div><div class="s">A(t, z, x)</div></div>
+      <div class="connector"></div>
+      <div class="node"><div class="t">AO signal</div><div class="s math">y = A&lambda;</div></div>
+      <div class="connector"></div>
+      <div class="node"><div class="t">Reconstruction</div><div class="s">MLEM &middot; PDHG &middot; FISTA</div></div>
+      <div class="connector"></div>
+      <div class="node"><div class="t">Metrics</div><div class="s">MSE &middot; SSIM &middot; CRC</div></div>
+    </div>
+  </section>
+
+  <!-- Documentation -->
+  <section>
+    <h2 data-reveal>Documentation</h2>
+    <p class="section-sub" data-reveal>Thirteen pages, plain Markdown with LaTeX math, rendered on GitHub.</p>
+    <div class="docs-cols">
+      <div data-reveal>
+        <h3>Guides</h3>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/01-theory.md">
+          <span class="n">01</span><span class="body"><span class="t">Theory</span><br><span class="d">Acousto-optic forward model, wave physics, inverse problem</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/02-installation.md">
+          <span class="n">02</span><span class="body"><span class="t">Installation</span><br><span class="d">Dependencies, CUDA/CuPy matrix, k-Wave system libraries</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/03-quickstart.md">
+          <span class="n">03</span><span class="body"><span class="t">Quick Start</span><br><span class="d">Complete simulation-to-reconstruction pipeline</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/04-configuration.md">
+          <span class="n">04</span><span class="body"><span class="t">Configuration</span><br><span class="d">JSON parameter file reference with example</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/05-architecture.md">
+          <span class="n">05</span><span class="body"><span class="t">Architecture</span><br><span class="d">Package design, data flow, CPU/GPU backend</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <h3 style="margin-top: 26px;">Project</h3>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/13-contributing.md">
+          <span class="n">13</span><span class="body"><span class="t">Contributing</span><br><span class="d">Workflow, code style, open work items</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/CHANGELOG.md">
+          <span class="n">—</span><span class="body"><span class="t">Changelog</span><br><span class="d">Release history</span></span><span class="arrow">&rarr;</span>
+        </a>
+      </div>
+      <div data-reveal style="--d: 0.1s">
+        <h3>API reference</h3>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/06-api-acoustic.md">
+          <span class="n">06</span><span class="body"><span class="t">Acoustic</span><br><span class="d">AcousticField, StructuredWave, PlaneWave, FocusedWave, tools</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/07-api-optic.md">
+          <span class="n">07</span><span class="body"><span class="t">Optic</span><br><span class="d">Laser, Absorber, Phantom</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/08-api-medium.md">
+          <span class="n">08</span><span class="body"><span class="t">Medium</span><br><span class="d">Homogeneous, Bubble and PVA media</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/09-api-experiment.md">
+          <span class="n">09</span><span class="body"><span class="t">Experiment</span><br><span class="d">Tomography, Focus, AO signal generation</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/10-api-reconstruction.md">
+          <span class="n">10</span><span class="body"><span class="t">Reconstruction</span><br><span class="d">Recon, AlgebraicRecon, AnalyticRecon, metrics</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/11-api-optimizers.md">
+          <span class="n">11</span><span class="body"><span class="t">Optimizers</span><br><span class="d">Update equations of the nine algorithms</span></span><span class="arrow">&rarr;</span>
+        </a>
+        <a class="doc-link" href="https://github.com/LucasDuclos/AcoustoOpticTomography/blob/main/docs/12-api-smatrix.md">
+          <span class="n">12</span><span class="body"><span class="t">SMatrix</span><br><span class="d">DENSE, CSR and SELL-C-&sigma; system matrices, preconditioners</span></span><span class="arrow">&rarr;</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer>
+    <div class="foot-grid">
+      <div>AOT_biomaps v2.9.1120 &mdash; Lucas Duclos, Universit&eacute; Paris-Saclay</div>
+      <div>MIT License &middot; <a href="https://github.com/LucasDuclos/AcoustoOpticTomography" style="color: var(--text);">github.com/LucasDuclos/AcoustoOpticTomography</a></div>
+      <div><span class="red-dot">&#9632;</span> Cover palette: CEA red #E60019</div>
+    </div>
+  </footer>
+
+</div>
+
+<script>
+  // Scroll reveal: progressive enhancement, content stays visible without JS.
+  (function () {
+    var els = document.querySelectorAll("[data-reveal]");
+    if (!("IntersectionObserver" in window)) return;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
+      });
+    }, { threshold: 0.12 });
+    els.forEach(function (el) { el.classList.add("reveal"); io.observe(el); });
+  })();
+</script>
+
+</body>
+</html>

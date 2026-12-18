@@ -1,151 +1,49 @@
-# Changelog - AOT_biomaps
+# Changelog
 
-Toutes les modifications notables de la librairie AOT_biomaps seront documentées dans ce fichier.
+[Docs Home](README.md)
 
-Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/), et ce projet respecte [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+All notable changes to AOT_biomaps are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
----
+## [2.9.1120] - 2026-12-18
 
-## [Unreleased]
+### Added
 
-### ✨ Ajouté
+- Multi-GPU acoustic field generation for on-the-fly SMatrix construction.
+- Multi-GPU acoustic field streaming: `Tomography.stream_acoustic_fields_multi_gpu()` runs one worker thread per device, never two simulations on the same GPU at once.
+- Probe calibration support: save and load calibration data (`.npz`), and apply per-element sensitivity maps and cross-talk matrices to the element signals.
+- Materialization option in `generate_acoustic_fields()` for improved memory management.
+- Memory management and parallel processing enhancements in the `Experiment` class (residency-aware AO forward model, bounded disk-reader workers for memmap fields).
+- Loading and saving methods for sparse matrices in the SMatrix classes.
+- Logging option in Lipschitz constant estimation.
 
-- **Nouveaux fichiers de documentation** :
-  - `docs/INSTALLATION.md` - Guide d'installation complet
-  - `docs/USAGE.md` - Guide d'utilisation détaillé avec exemples
-  - `docs/API_REFERENCE.md` - Référence API complète
-  - `docs/ARCHITECTURE.md` - Documentation de l'architecture
-  - `docs/CONTRIBUTING.md` - Guide de contribution
-  - `docs/CHANGELOG.md` - Historique des modifications
+### Changed
 
-- **Nouveaux modules** :
-  - `AOT_biomaps/AOT_Recon/AOT_Kernels.py` - Centralisation des noyaux CPU/GPU
-  - `AOT_biomaps/AOT_Recon/SparseMatrixWrapper.py` - Wrapper unifié pour matrices creuses
-  - `AOT_biomaps/AOT_Recon/test_kernels.py` - Tests des noyaux et matrices
-  - `AOT_biomaps/AOT_Recon/AOT_SparseSMatrix/` - Package pour matrices creuses (CSR, SELL)
-  - `AOT_biomaps/AOT_Medium/` - Package pour modélisation des milieux
-  - `AOT_biomaps/AOT_Experiment/ExperimentTools.py` - Outils pour expériences
+- SMatrix on-the-fly generation synchronized with acoustic/experiment changes; DENSE and CSR SMatrix modules completed.
+- Medium `c_mean` calculation now uses the probe-center value instead of the grid edge.
+- PDHG implementation enhanced; dependencies updated.
+- Package code structure and documentation refactored.
+- GPU device assignment logic made consistent across SMatrix classes.
+- SMatrix_SELL cache handling improved for performance.
+- Device management and GPU support unified across optimizers and SMatrix classes.
+- SMatrix classes: format tags added, metadata handling improved, matrix-type compatibility checks enforced.
+- CUDA kernels (`AOT_biomaps_kernels.cu`) and Python reconstruction logic refactored.
+- `AnalyticRecon`: grid resampling method added, parameter checks improved, sample-rate handling refined.
+- Directory handling in `AlgebraicRecon` for loading reconstruction files.
 
-- **Nouveaux algorithmes** :
-  - Support complet de MLEM avec matrices creuses
-  - Implémentation de PDHG (Primal-Dual Hybrid Gradient)
-  - Implémentation de LS (Least Squares)
-  - Implémentation de MAPEM (Maximum A Posteriori)
-  - Implémentation de DEPIERRO
-  - Implémentation de LBFGS
+### Fixed
 
-- **Fonctionnalités** :
-  - Support des matrices creuses CSR et SELL-C-sigma
-  - Basculement automatique CPU/GPU
-  - Gestion des dépendances optionnelles (CuPy, matplotlib)
-  - Noyaux CUDA centralisés dans `AOT_biomaps_kernels.cu`
+- Parameter naming consistency in `AlgebraicRecon` SMatrix loading methods.
+- Conditional check for Algebraic reconstruction in the `Recon` class.
+- MSE calculations refined in the `Recon` class; `mse()` now returns a float.
 
-### 🔧 Modifié
+### Library state at this release
 
-- **Gestion des dépendances** :
-  - Toutes les dépendances optionnelles (CuPy, matplotlib, kWave) sont maintenant gérées avec try/except
-  - La librairie fonctionne sans CuPy en utilisant uniquement NumPy
-  - Les imports de matplotlib sont protégés
-
-- **Type hints** :
-  - Correction des type hints utilisant `cp.ndarray` pour éviter les erreurs quand CuPy n'est pas installé
-  - Utilisation de `TYPE_CHECKING` et de string literals pour les types CuPy
-
-- **AOT_Kernels.py** :
-  - Ajout de fonctions helpers (`_is_cupy_array`, `_as_cupy_array`, `_as_numpy_array`)
-  - Toutes les fonctions utilisent maintenant les helpers pour la gestion des arrays
-
-- **SparseMatrix files** :
-  - `SparseSMatrix_CSR.py` : Ajout de TYPE_CHECKING et gestion de cp=None
-  - `SparseSMatrix_SELL.py` : Ajout de TYPE_CHECKING et gestion de cp=None
-  - `SparseMatrixWrapper.py` : Ajout de TYPE_CHECKING
-
-- **Optimizers** :
-  - `MLEM.py` : Support des matrices creuses via SparseMatrixWrapper
-  - `PDHG.py` : Made CuPy import optional
-  - `LS.py` : Made CuPy import optional
-  - `MAPEM.py` : Made CuPy import optional
-  - `DEPIERRO.py` : Made CuPy import optional
-  - `LBFGS.py` : Made CuPy import optional
-
-- **Recon files** :
-  - `AlgebraicRecon.py` : Made matplotlib import optional
-  - `AnalyticRecon.py` : Made CuPy import optional
-  - `_mainRecon.py` : Made matplotlib import optional
-
-- **Acoustic files** :
-  - `_mainAcoustic.py` : Made kWave import optional with warning
-
-- **README.md** : Mise à jour avec badges, structure améliorée, exemples
-
-### 🐛 Corrigé
-
-- **Import errors** : Correction des erreurs d'import quand CuPy ou matplotlib ne sont pas installés
-- **Type hints errors** : Correction des erreurs de type hints avec `cp.ndarray` quand CuPy n'est pas disponible
-- **test_kernels.py** : Correction des caractères Unicode pour la compatibilité Windows
-- **MLEM test data** : Correction de la forme des données de test (y doit être (T, N) pas (T, Z, X))
-
-### 🗑️ Supprimé
-
-- Aucune suppression majeure dans cette version
+- Modules: `AOT_Medium` (Homogeneous, PVA, Bubble), `AOT_Acoustic` (FocusedWave, StructuredWave, PlaneWave; IrregularWave is a placeholder), `AOT_Optic` (Laser, Absorber, Phantom), `AOT_Experiment` (Tomography, Focus), `AOT_Recon` (AlgebraicRecon, AnalyticRecon; DeepLearningRecon is a placeholder), `AOT_SMatrix` (DENSE, CSR, SELL-C-sigma), `AOT_Preconditioner` (NONE, DIAGONAL).
+- Nine optimizers in `AOT_Recon/AOT_Optimizers/`: MLEM, PGD, FISTA, MAPEM, DEPIERRO, PPGMLEM, PGC, PDHG, LBFGS.
+- Dual CPU/GPU backend: NumPy fallback for every numerical routine; CuPy with custom CUDA kernels compiled via `cp.RawModule` on GPU. CPU-only installations are supported.
+- Multi-GPU acoustic field streaming and on-the-fly SMatrix generation.
+- Known issues (broken `aot.initialize()`, ineffective `install.py` flags, missing `__main__.py`, unimplemented placeholders) are listed in [02-installation.md](02-installation.md#known-issues) and [13-contributing.md](13-contributing.md#areas-that-need-contribution).
 
 ---
 
-## [1.0.0] - 2025-11-24
-
-### ✨ Ajouté
-
-- **Version initiale** : Première version stable de AOT_biomaps
-- **Fonctionnalités de base** :
-  - Reconstruction tomographique (MLEM, Analytic)
-  - Simulation acoustique (PlaneWave, FocusedWave)
-  - Modélisation optique (Laser)
-  - Gestion des expériences (Tomography)
-
----
-
-## 📜 Format du Changelog
-
-### Types de modifications
-
-- `✨ Ajouté` : Pour les nouvelles fonctionnalités
-- `🔧 Modifié` : Pour les modifications de fonctionnalités existantes
-- `🐛 Corrigé` : Pour les correctifs de bugs
-- `🗑️ Supprimé` : Pour les suppressions de fonctionnalités
-- `📚 Documentation` : Pour les modifications de documentation
-- `🔒 Sécurité` : Pour les correctifs de sécurité
-- `⚡ Performance` : Pour les améliorations de performance
-
-### Conventions de versionnage
-
-Cette librairie utilise le [Semantic Versioning](https://semver.org/) :
-
-- **MAJOR** : Modifications incompatibles avec les versions précédentes
-- **MINOR** : Ajout de fonctionnalités compatibles avec les versions précédentes
-- **PATCH** : Correctifs de bugs compatibles avec les versions précédentes
-
----
-
-## 🎯 Roadmap
-
-### Prochaines versions
-
-- **1.1.0** (Prévu) :
-  - Amélioration des performances GPU
-  - Ajout de nouveaux algorithmes de reconstruction
-  - Meilleure documentation et exemples
-
-- **2.0.0** (Futur) :
-  - Refactorisation majeure de l'architecture
-  - Support de nouveaux types de données
-  - Intégration avec d'autres librairies d'imagerie
-
----
-
-## 🙏 Remerciements
-
-Merci à tous les contributeurs qui ont rendu cette librairie possible !
-
----
-
-**Retour à la [documentation principale](README.md)**
+[Docs Home](README.md)

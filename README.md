@@ -1,183 +1,88 @@
 # AcoustoOpticTomography (AOT_biomaps)
 
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8--3.12-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Status: Active Development](https://img.shields.io/badge/status-Active_Development-orange.svg)]()
+[![Version](https://img.shields.io/badge/version-2.9.1120-orange.svg)]()
 
-**AOT_biomaps** is an advanced Python library for **Acousto-Optic Tomography (AOT)**. It provides comprehensive tools for image reconstruction, acoustic simulation, optical modeling, and 2D/3D data processing.
+**AOT_biomaps** is a Python library for **acousto-optic tomography (AOT)** in biomedical imaging. It covers the full chain: propagation media, acoustic field simulation (k-Wave), optical phantom modeling, acousto-optic forward signal generation, and image reconstruction with nine iterative algorithms plus analytic methods — on CPU (NumPy) and GPU (CuPy).
 
-## 📌 About the Project
+## Documentation
 
-This library was developed to meet the needs of the biomedical imaging research community, particularly for Acousto-Optic Tomography applications. It combines advanced reconstruction algorithms with optimized CPU and GPU implementations.
+The complete documentation lives in [`docs/`](docs/README.md): thirteen pages of theory, guides and API reference, written in Markdown with LaTeX formulas. An animated cover page is served by GitHub Pages at [`docs/index.html`](docs/index.html).
 
-### Key Features
+| Guide | API reference |
+|-------|---------------|
+| [Theory](docs/01-theory.md) — forward model, wave physics, inverse problem | [Acoustic](docs/06-api-acoustic.md) |
+| [Installation](docs/02-installation.md) | [Optic](docs/07-api-optic.md) |
+| [Quick Start](docs/03-quickstart.md) | [Medium](docs/08-api-medium.md) |
+| [Configuration](docs/04-configuration.md) | [Experiment](docs/09-api-experiment.md) |
+| [Architecture](docs/05-architecture.md) | [Reconstruction](docs/10-api-reconstruction.md) |
+| [Contributing](docs/13-contributing.md) | [Optimizers](docs/11-api-optimizers.md) — update equations |
+| [Changelog](docs/CHANGELOG.md) | [SMatrix](docs/12-api-smatrix.md) — DENSE / CSR / SELL-C-$\sigma$ |
 
-- ✅ **Tomographic Reconstruction**: MLEM, PDHG, LS, DEPIERRO, MAPEM, LBFGS
-- ✅ **Multi-Device Support**: CPU (NumPy) and GPU (CuPy) with automatic fallback
-- ✅ **Sparse Matrices**: Optimized CSR and SELL-C-sigma implementations
-- ✅ **Acoustic Simulation**: Plane, focused, irregular waves
-- ✅ **Optical Modeling**: Lasers, absorbers, heterogeneous media
-- ✅ **Signal Processing**: Filtering, backprojection, Radon transform
-- ✅ **Visualization**: 2D/3D visualization tools (optional with matplotlib)
+## Key features
 
-### Modular Architecture
+- **Acoustic simulation**: plane, focused and structured waves; k-Wave pseudospectral solver with power-law attenuation; GPU streaming with I/Q demodulation; multi-GPU support.
+- **Optical modeling**: Gaussian laser beams, absorber phantoms, ROI masks.
+- **Media**: homogeneous, bubble and PVA (multi-phase random heterogeneity) propagation media.
+- **Reconstruction**: MLEM, MAPEM, DEPIERRO, PPGMLEM, PGD, PGC, FISTA, PDHG, LBFGS, with MRF regularization potentials (quadratic, Huber, relative difference, total variation) and automatic step-size estimation.
+- **Analytic reconstruction**: inverse Fourier and filtered backprojection (iRADON) on quadrature-demodulated data.
+- **System matrices**: DENSE, CSR and SELL-C-$\sigma$ sparse formats with relative thresholding and on-the-fly generation.
+- **Dual backend**: every numerical routine exists in NumPy and CuPy with automatic fallback.
 
-```
-AOT_biomaps/
-├── AOT_Acoustic/     # Acoustic simulation
-├── AOT_Experiment/    # Experiment management
-├── AOT_Medium/       # Medium modeling
-├── AOT_Optic/        # Optical modeling
-├── AOT_Recon/        # Reconstruction algorithms
-│   ├── AOT_Optimizers/   # MLEM, PDHG, LS, etc.
-│   ├── AOT_PotentialFunctions/ # Potential functions
-│   └── AOT_SparseSMatrix/    # Sparse matrices (CSR, SELL)
-└── Config.py         # Global configuration
-```
-
-## 🚀 Installation
-
-See [INSTALLATION.md](docs/INSTALLATION.md) for detailed instructions.
-
-### Quick Installation
+## Installation
 
 ```bash
-# Clone the repository
 git clone https://github.com/LucasDuclos/AcoustoOpticTomography.git
 cd AcoustoOpticTomography
-
-# Install in development mode
 pip install -e .
-
-### GPU Support (Included by Default)
-
-By default, **CuPy** is automatically included if CUDA is detected on your system. The installer will detect your CUDA version and install the appropriate CuPy package.
-
-To manually specify your CUDA version:
-
-```bash
-# For CUDA 11.x
-pip install cupy-cuda11x
-
-# For CUDA 12.x
-pip install cupy-cuda12x
-
-# For CUDA 13.x
-pip install cupy-cuda13x
-
-# For CUDA 14.x
-pip install cupy-cuda14x
 ```
 
-**CPU-only installation:**
-```bash
-pip install aot-biomaps --cpu
-# or
-AOT_BIOMAPS_CPU_ONLY=true pip install aot-biomaps
-```
+GPU support requires the CuPy wheel matching your CUDA version (`pip install cupy-cuda12x` for CUDA 12.x). Without CuPy the library runs on CPU only. Acoustic simulation additionally requires the k-Wave system libraries (see [Installation](docs/02-installation.md)).
 
-## 📖 Documentation
-
-- [📥 Installation](docs/INSTALLATION.md) - Complete installation guide
-- [🎯 Usage](docs/USAGE.md) - Examples and tutorials
-- [🔧 API Reference](docs/API_REFERENCE.md) - Technical documentation
-- [🏗️ Architecture](docs/ARCHITECTURE.md) - Library design
-- [🤝 Contributing](docs/CONTRIBUTING.md) - How to contribute
-- [📜 Changelog](docs/CHANGELOG.md) - Release history
-
-## 🎯 Quick Start Example
+## Quick start
 
 ```python
-import numpy as np
-from AOT_biomaps import Tomography, AlgebraicRecon
-from AOT_biomaps.AOT_Recon.ReconEnums import ReconType
+import AOT_biomaps as aot
+from AOT_biomaps import Params, Tomography, WaveType, FormatSave
 
-# Create a tomography experiment
-experiment = Tomography(
-    optic_image_path="path/to/optic_image.npy",
-    acoustic_fields_path="path/to/acoustic_fields.npy"
-)
+params = Params("config.json")                      # see docs/04-configuration.md
+exp = Tomography(params=params,
+                 acousticType=WaveType.StructuredWave,
+                 formatSave=FormatSave.HDR_IMG)
 
-# Setup reconstruction
-recon = AlgebraicRecon(
-    experiment=experiment,
-    reconType=ReconType.Algebraic,
-    optimizerType="MLEM",
-    numIterations=100
-)
+exp.generate_phantom()                              # optical phantom (lambda map)
+exp.generate_medium()                               # propagation medium
+exp.generate_activeList(N=64)                       # structured illumination patterns
+exp.generate_acoustic_fields(fieldDataPath="fields/")  # k-Wave simulation
+exp.check()
 
-# Run reconstruction
+y = exp.generate_AOsignal(withTumor=True)           # forward model y = A * lambda
+
+from AOT_biomaps import AlgebraicRecon, OptimizerType, SMatrixType
+recon = AlgebraicRecon(experiment=exp, saveDir="results/",
+                       optimizer=OptimizerType.MLEM,
+                       numIterations=100,
+                       smatrixType=SMatrixType.SELL)
+recon.generate_SMatrix()
 recon.run(withTumor=True)
-
-# Save results
-recon.save(withTumor=True, saveDir="results/")
+recon.calculate_MSE(); recon.calculate_SSIM(); recon.calculate_CRC()
+recon.save(withTumor=True)
 ```
 
-## 🔧 Dependencies
+Full walkthrough and variants (focused waves, analytic reconstruction): [Quick Start](docs/03-quickstart.md).
 
-### Core Dependencies (Required)
-- Python ≥ 3.8
-- NumPy ≥ 1.20
+## Requirements
 
-### Optional Dependencies
-- **CuPy** ≥ 10.0 - For GPU acceleration
-- **Matplotlib** ≥ 3.0 - For visualization
-- **tqdm** ≥ 4.0 - For progress bars
-- **SciPy** ≥ 1.7 - For signal processing
-- **kWave** - For acoustic simulation (optional)
+- Python 3.8 – 3.12
+- Core: NumPy, SciPy, Matplotlib, Numba, scikit-image, h5py, tqdm, psutil, threadpoolctl
+- Optional: CuPy (GPU), k-wave-python (acoustic simulation), IPython (notebooks)
 
-### Compatibility Matrix
+## License
 
-| Feature | CPU (NumPy) | GPU (CuPy) |
-|---------|-------------|-------------|
-| MLEM Reconstruction | ✅ | ✅ |
-| PDHG Reconstruction | ✅ | ✅ |
-| CSR Matrices | ✅ | ✅ |
-| SELL Matrices | ✅ | ✅ |
-| Visualization | ✅ | ✅ |
-| Acoustic Simulation | ✅ | ⚠️ (kWave required) |
+Distributed under the MIT License.
 
-## 📊 Performance
+## Author
 
-### Benchmark (on standard dataset)
-
-| Algorithm | CPU (s) | GPU (s) | Speedup |
-|-----------|---------|---------|---------|
-| MLEM | 45.2 | 2.1 | **21.5x** |
-| PDHG | 38.7 | 1.8 | **21.5x** |
-| LS | 22.4 | 1.2 | **18.7x** |
-
-### Memory Usage
-
-| Matrix | Format | Size (GB) |
-|--------|--------|-----------|
-| 100x100x100x50 | Dense | 19.1 |
-| 100x100x100x50 | CSR | 0.8 |
-| 100x100x100x50 | SELL | 0.6 |
-
-## 🤝 Contributing
-
-Contributions are welcome! See [CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines.
-
-### How to Contribute
-
-1. Fork the project
-2. Create a branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-## 📜 License
-
-Distributed under the MIT License. See [LICENSE](LICENSE) for more information.
-
-## 🙏 Acknowledgments
-
-- Biomedical Imaging Laboratory
-- All contributors who participated in this project
-
----
-
-**Contact**: For any questions or suggestions, feel free to open an issue or contact me directly.
-
-[🐙 GitHub](https://github.com/LucasDuclos/AcoustoOpticTomography) | [📧 Email](mailto:lucas.duclos@universite-paris-saclay.fr)
+Lucas Duclos — Université Paris-Saclay
+[lucas.duclos@universite-paris-saclay.fr](mailto:lucas.duclos@universite-paris-saclay.fr)
