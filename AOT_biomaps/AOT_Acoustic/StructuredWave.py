@@ -3,7 +3,18 @@ from __future__ import annotations
 from AOT_biomaps.Config import config
 from ._mainAcoustic import KWAVE_AVAILABLE, AcousticField
 from .AcousticEnums import TypeSim, WaveType, ApodType
-from .AcousticTools import detect_space_0_and_space_1, get_angle, get_frequency, format_angle, compute_field_numba, get_piezo_to_grid_mapping, tukey_window, apply_probe_calibration, apply_fractional_delays
+from .AcousticTools import (
+    detect_space_0_and_space_1,
+    get_angle,
+    get_frequency,
+    format_angle,
+    compute_field_numba,
+    get_piezo_to_grid_mapping,
+    tukey_window,
+    apply_probe_calibration,
+    apply_fractional_delays,
+    finalize_calibrated_emission,
+)
 
 import os
 import numpy as np
@@ -262,7 +273,7 @@ class StructuredWave(AcousticField):
         Parameters:
             source: k-Wave source object (p_mask and p will be modified).
             dead_piezo (optional): Indices of elements forced to zero emission,
-                applied by zeroing their entry in the sensitivity map.
+                applied before and after cross-talk so they remain silent.
             burst (optional): 1D emission waveform, assumed sampled at the
                 SIMULATION rate (1/dt). Resample beforehand if not.
 
@@ -297,13 +308,17 @@ class StructuredWave(AcousticField):
         if not active_mask.any():
             raise ValueError("No emitting element left after the dead-piezo mask.")
 
-        # Dead elements are handled through the sensitivity map (sensitivity 0),
-        # which also covers elements measured as dead in the calibration file.
+        # Zero sensitivity marks both requested and measured dead elements.
         sensitivity_map = self.sensitivity_map
         if dead_mask.any():
-            sensitivity_map = np.ones(num_elements, dtype=np.float64) if sensitivity_map is None else np.array(sensitivity_map, dtype=np.float64, copy=True)
+            if sensitivity_map is None:
+                sensitivity_map = np.ones(num_elements, dtype=np.float64)
+            else:
+                sensitivity_map = np.array(
+                    sensitivity_map, dtype=np.float64, copy=True
+                )
             sensitivity_map[dead_mask] = 0.0
-            
+
         probe_physical_width = (num_elements - 1) * pitch + element_width
         grid_center_x = (Nx * dx) / 2.0
         probe_start_x = grid_center_x - (probe_physical_width / 2.0)
@@ -328,9 +343,14 @@ class StructuredWave(AcousticField):
         element_signals = apply_fractional_delays(base_sig, dt, delay_sec)
         element_signals *= w[:, None]
 
-        # delayedSignal keeps the pre-calibration signals so plot_delay still shows the pure steering delays; the calibrated signals are emitted.
+        # Keep pre-calibration signals for plot_delay; calibrated signals are emitted.
         self.delayedSignal = element_signals
-        element_signals = apply_probe_calibration(element_signals, sensitivity_map, self.cross_talk_matrix)
+        element_signals = apply_probe_calibration(
+            element_signals, sensitivity_map, self.cross_talk_matrix
+        )
+        element_signals, emission_mask = finalize_calibrated_emission(
+            element_signals, sensitivity_map, np.flatnonzero(dead_mask)
+        )
 
         num_time_steps = element_signals.shape[1]
 
@@ -339,6 +359,7 @@ class StructuredWave(AcousticField):
             el_width_px = 1
 
         grid_signals = np.zeros((Nx, num_time_steps))
+        # Map calibrated outputs so an OFF element can emit through cross-talk.
         mappings = get_piezo_to_grid_mapping(
             Nx=Nx,
             dx=dx,
@@ -346,7 +367,7 @@ class StructuredWave(AcousticField):
             element_width=element_width,
             pitch=pitch,
             probe_start_x=probe_start_x,
-            active_list=active_list
+            active_list=emission_mask.astype(int),
         )
 
         for (elem_idx, pixel_idx, weight) in mappings:
@@ -555,3 +576,4 @@ class StructuredWave(AcousticField):
         )
 
         return field
+

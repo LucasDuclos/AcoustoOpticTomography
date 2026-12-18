@@ -1764,11 +1764,12 @@ class AcousticField(ABC):
         )
 
     @abstractmethod
-    def _set_up_source(self, source, burst=None):
+    def _set_up_source(self, source, dead_piezo=None, burst=None):
         """
         Abstract method: each subclass must implement its own source setup.
         All grid/physical parameters come from self.medium (SIMULATION grid);
-        the source is always built at the simulation sampling rate.
+        the source is always built at the simulation sampling rate. dead_piezo
+        contains optional element indices that must remain silent.
         """
         pass
 
@@ -2094,3 +2095,4 @@ class AcousticField(ABC):
         except Exception as e:
             print(f"[AOT-biomaps] Error in _load_fieldHYDRO_XYZ method: {e}")
             raise
+

@@ -1402,13 +1402,15 @@ def save_probe_calibration(path, sensitivity, cross_talk, frequencies_hz, voltag
 
     Args:
         path: Output .npz file path.
-        sensitivity: Per-element emission sensitivity, shape
-            (n_freq, n_volt, num_elements), linear scale (diagonal of the
-            single-TX response matrix), typically normalized to max 1.
+        sensitivity: Per-element relative emission sensitivity, shape
+            (n_freq, n_volt, num_elements), on a linear scale. The metric and
+            normalization must be recorded in meta. A common scale across
+            frequencies preserves the measured frequency response.
         cross_talk: Cross-talk matrix, shape
             (n_freq, n_volt, num_elements, num_elements); cross_talk[i, j] is
-            the fraction of the signal emitted by element j that appears on
-            element i. Diagonal should be 1.
+            the fraction of the signal emitted by element j attributed to
+            output element i. Diagonal should be 1. RX-derived estimates must
+            document their RX normalization and reciprocity assumptions in meta.
         frequencies_hz: Emission frequencies of each condition, shape (n_freq,).
         voltages_v: Emission voltages of each condition, shape (n_volt,).
         probe: Optional dict with probe geometry keys 'num_elements',
@@ -1433,6 +1435,10 @@ def save_probe_calibration(path, sensitivity, cross_talk, frequencies_hz, voltag
         raise ValueError(f"frequencies_hz must have shape ({n_freq},), got {frequencies_hz.shape}.")
     if voltages_v.shape != (n_volt,):
         raise ValueError(f"voltages_v must have shape ({n_volt},), got {voltages_v.shape}.")
+    if not np.all(np.isfinite(sensitivity)) or np.any(sensitivity < 0):
+        raise ValueError("sensitivity must contain finite, non-negative values.")
+    if not np.all(np.isfinite(cross_talk)):
+        raise ValueError("cross_talk must contain only finite values.")
 
     probe = probe or {}
     payload = {
@@ -1510,24 +1516,93 @@ def apply_probe_calibration(element_signals, sensitivity_map=None, cross_talk_ma
 
     Args:
         element_signals: Per-element signals, shape (num_elements, n_samples).
-        sensitivity_map: Optional per-element emission sensitivity, shape (num_elements,).
-        cross_talk_matrix: Optional cross-talk matrix, shape (num_elements, num_elements).
+        sensitivity_map: Optional per-element emission sensitivity, shape
+            (num_elements,).
+        cross_talk_matrix: Optional cross-talk matrix, shape
+            (num_elements, num_elements).
 
     Returns:
-        numpy.ndarray: Calibrated element signals, shape (num_elements, n_samples).
+        Calibrated element signals, shape (num_elements, n_samples).
+
+    Raises:
+        ValueError: If input shapes or calibration values are invalid.
     """
     if sensitivity_map is None and cross_talk_matrix is None:
         return element_signals
     element_signals = np.asarray(element_signals, dtype=np.float64)
+    if element_signals.ndim != 2:
+        raise ValueError("element_signals must be a 2-D array.")
     num_elements = element_signals.shape[0]
     if sensitivity_map is not None:
         sensitivity_map = np.asarray(sensitivity_map, dtype=np.float64)
         if sensitivity_map.shape != (num_elements,):
-            raise ValueError(f"sensitivity_map must have shape ({num_elements},), got {sensitivity_map.shape}.")
+            raise ValueError(
+                f"sensitivity_map must have shape ({num_elements},), "
+                f"got {sensitivity_map.shape}."
+            )
+        if not np.all(np.isfinite(sensitivity_map)) or np.any(sensitivity_map < 0):
+            raise ValueError("sensitivity_map must be finite and non-negative.")
         element_signals = element_signals * sensitivity_map[:, None]
     if cross_talk_matrix is not None:
         cross_talk_matrix = np.asarray(cross_talk_matrix, dtype=np.float64)
         if cross_talk_matrix.shape != (num_elements, num_elements):
-            raise ValueError(f"cross_talk_matrix must have shape ({num_elements}, {num_elements}), got {cross_talk_matrix.shape}.")
+            raise ValueError(
+                f"cross_talk_matrix must have shape "
+                f"({num_elements}, {num_elements}), got {cross_talk_matrix.shape}."
+            )
+        if not np.all(np.isfinite(cross_talk_matrix)):
+            raise ValueError("cross_talk_matrix must contain only finite values.")
         element_signals = cross_talk_matrix @ element_signals
     return element_signals
+
+
+def finalize_calibrated_emission(element_signals, sensitivity_map=None, dead_piezo=None):
+    """Apply the final dead mask and identify elements that really emit.
+
+    Cross-talk can create a nonzero signal on an element that was OFF in the
+    initial pattern. Conversely, matrix multiplication can reintroduce signal
+    on a dead element after its sensitivity was zeroed. This helper applies
+    the final dead mask and computes the mask used for grid mapping.
+
+    Args:
+        element_signals: Calibrated signals, shape (num_elements, n_samples).
+        sensitivity_map: Optional per-element emission sensitivity. Zero entries
+            identify elements that must remain silent.
+        dead_piezo: Optional indices of elements forced to zero emission.
+
+    Returns:
+        Tuple (signals, emission_mask). signals has shape
+        (num_elements, n_samples), and emission_mask is a boolean array with
+        shape (num_elements,).
+
+    Raises:
+        ValueError: If input shapes, sensitivity values or dead indices are invalid.
+    """
+    signals = np.asarray(element_signals, dtype=np.float64)
+    if signals.ndim != 2:
+        raise ValueError("element_signals must be a 2-D array.")
+    num_elements = signals.shape[0]
+    dead_mask = np.zeros(num_elements, dtype=bool)
+    if sensitivity_map is not None:
+        sensitivity = np.asarray(sensitivity_map, dtype=np.float64).ravel()
+        if sensitivity.shape != (num_elements,):
+            raise ValueError(
+                f"sensitivity_map must have shape ({num_elements},), "
+                f"got {sensitivity.shape}."
+            )
+        if not np.all(np.isfinite(sensitivity)) or np.any(sensitivity < 0):
+            raise ValueError("sensitivity_map must be finite and non-negative.")
+        dead_mask |= sensitivity == 0.0
+    if dead_piezo is not None:
+        dead_idx = np.asarray(dead_piezo, dtype=int).ravel()
+        if dead_idx.size and (dead_idx.min() < 0 or dead_idx.max() >= num_elements):
+            raise ValueError(
+                f"dead_piezo indices must be in [0, {num_elements - 1}], "
+                f"got {dead_idx}."
+            )
+        dead_mask[dead_idx] = True
+    if dead_mask.any():
+        signals = signals.copy()
+        signals[dead_mask, :] = 0.0
+    emission_mask = np.any(signals != 0.0, axis=1)
+    return signals, emission_mask

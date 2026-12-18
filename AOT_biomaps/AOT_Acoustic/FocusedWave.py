@@ -1,6 +1,11 @@
 from ._mainAcoustic import AcousticField
 from .AcousticEnums import WaveType
-from .AcousticTools import get_piezo_to_grid_mapping, apply_probe_calibration, apply_fractional_delays
+from .AcousticTools import (
+    get_piezo_to_grid_mapping,
+    apply_probe_calibration,
+    apply_fractional_delays,
+    finalize_calibrated_emission,
+)
 
 import os
 import numpy as np
@@ -85,7 +90,7 @@ class FocusedWave(AcousticField):
         plt.ylim(bottom=min_active_time * 0.95)  # Add 5% margin for readability
         plt.show()
 
-    def _set_up_source(self, source, burst=None):
+    def _set_up_source(self, source, dead_piezo=None, burst=None):
         """
         Configure the k-Wave source for a focused wave in 2D.
         All grid/physical parameters are taken from self.medium (SIMULATION
@@ -99,6 +104,8 @@ class FocusedWave(AcousticField):
 
         Args:
             source: k-Wave source object (p_mask and p will be modified).
+            dead_piezo (optional): Indices of elements forced to remain silent
+                before and after cross-talk.
             burst (optional): 1D emission waveform, assumed sampled at the
                 SIMULATION rate (1/dt). Falls back to self.custom_burst.
                 If both are None, a tone_burst at f_US is generated.
@@ -134,8 +141,18 @@ class FocusedWave(AcousticField):
         # Geometric distances to the focal point
         distances = np.sqrt((element_x_coords - focal_x) ** 2 + focal_z ** 2)
 
-        # Active aperture: elements within tx_width/2 of the focal line
-        active_mask = (np.abs(element_x_coords - focal_x) <= tx_width / 2.0).astype(int)
+        # Active aperture: elements within tx_width/2 of the focal line.
+        active_mask = np.abs(element_x_coords - focal_x) <= tx_width / 2.0
+        dead_mask = np.zeros(num_elements, dtype=bool)
+        if dead_piezo is not None:
+            dead_idx = np.asarray(dead_piezo, dtype=int).ravel()
+            if dead_idx.size and (dead_idx.min() < 0 or dead_idx.max() >= num_elements):
+                raise ValueError(
+                    f"dead_piezo indices must be in [0, {num_elements - 1}], "
+                    f"got {dead_idx}."
+                )
+            dead_mask[dead_idx] = True
+        active_mask &= ~dead_mask
         if not np.any(active_mask):
             return source
 
@@ -157,15 +174,20 @@ class FocusedWave(AcousticField):
         # Exact band-limited fractional delay per element (FFT phase ramp).
         element_signals = apply_fractional_delays(base_sig, dt, delays_sec)
 
-        # Inactive elements are discarded by the grid mapping anyway; zero them
-        # so cross-talk does not leak their (unused) signal into active elements.
+        # Apply the initial aperture before calibration. Calibrated outputs outside
+        # this aperture are retained when cross-talk makes them nonzero.
         element_signals = element_signals * active_mask[:, None]
 
-        # Kept for plot_delay (times are in SIMULATION sampling)
+        # Kept for plot_delay (times are in SIMULATION sampling).
         self.delayedSignal = element_signals
-        element_signals = apply_probe_calibration(element_signals, self.sensitivity_map, self.cross_talk_matrix)
+        element_signals = apply_probe_calibration(
+            element_signals, self.sensitivity_map, self.cross_talk_matrix
+        )
+        element_signals, emission_mask = finalize_calibrated_emission(
+            element_signals, self.sensitivity_map, np.flatnonzero(dead_mask)
+        )
 
-        # Element -> grid pixel mapping with fractional coverage
+        # Element -> grid pixel mapping with fractional coverage.
         grid_signals = np.zeros((Nx, element_signals.shape[1]))
         mappings = get_piezo_to_grid_mapping(
             Nx=Nx,
@@ -174,7 +196,7 @@ class FocusedWave(AcousticField):
             element_width=element_width,
             pitch=pitch,
             probe_start_x=probe_start_x,
-            active_list=active_mask,
+            active_list=emission_mask.astype(int),
         )
 
         for (elem_idx, pixel_idx, weight) in mappings:
